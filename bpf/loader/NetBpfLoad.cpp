@@ -16,7 +16,6 @@
 
 #define LOG_TAG "NetBpfLoad"
 
-#include <algorithm>
 #include <arpa/inet.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
@@ -59,14 +58,14 @@
 #include <android-base/unique_fd.h>
 #include <android/api-level.h>
 
-#include <com_android_tethering_readonly_flags.h>
-
-#define BPF_SUPPORT_CMD_FIXUP
 #include "BpfSyscallWrappers.h"
 #include "bpf/BpfUtils.h"
 #include "bpf_map_def.h"
 
-using android::base::borrowed_fd;
+// The following matches bpf_helpers.h, which is only for inclusion in bpf code
+#define BPFLOADER_MAINLINE_S_VERSION 42u
+#define BPFLOADER_MAINLINE_25Q2_VERSION 47u
+
 using android::base::EndsWith;
 using android::base::GetIntProperty;
 using android::base::GetProperty;
@@ -86,35 +85,48 @@ using std::vector;
 namespace android {
 namespace bpf {
 
-// This verifies the macro and the C++ api are in sync, and that they're compile time known.
-constexpr auto useLibBpf = COM_ANDROID_TETHERING_READONLY_FLAGS_USE_LIBBPF;
-static_assert(std::is_same<decltype(useLibBpf), const bool>::value, "useLibBpf must be a boolean.");
-static_assert(useLibBpf == com::android::tethering::readonly::flags::use_libbpf(), "useLibBpf flag mismatch");
-
-// Due to support for RiscV not yet having been released,
-// there is no minimum supported api level for it.
+// Bpf programs may specify per-program & per-map selinux_context and pin_subdir.
 //
-// Thus in //build/soong/cc/api_level.go
-//   MinApiForArch(riscv64)
-// will return FutureApiLevel which results in
-// __ANDROID_API__ == __ANDROID_MIN_SDK_VERSION__ == 10000
+// The BpfLoader needs to convert these bpf.o specified strings into an enum
+// for internal use (to check that valid values were specified for the specific
+// location of the bpf.o file).
 //
-// Normally __ANDROID_API__ is 'min_sdk_version = 30' from Android.bp
-#if defined(__riscv)
-static_assert(__ANDROID_API__ == 10000, "TODO: add proper mainline riscv support");
-#else
-static_assert(__ANDROID_API__ == 30, "NetBpfLoad must be compiled for 30/R");
-#endif
+// It also needs to map selinux_context's into pin_subdir's.
+// This is because of how selinux_context is actually implemented via pin+rename.
+//
+// Thus 'domain' enumerates all selinux_context's/pin_subdir's that the BpfLoader
+// is aware of.  Thus there currently needs to be a 1:1 mapping between the two.
+//
+enum class domain : int {
+    unspecified = 0,    // means just use the default for that specific pin location
+    tethering,          // (S+) fs_bpf_tethering     /sys/fs/bpf/tethering
+    net_private,        // (T+) fs_bpf_net_private   /sys/fs/bpf/net_private
+    net_shared,         // (T+) fs_bpf_net_shared    /sys/fs/bpf/net_shared
+    netd_readonly,      // (T+) fs_bpf_netd_readonly /sys/fs/bpf/netd_readonly
+    netd_shared,        // (T+) fs_bpf_netd_shared   /sys/fs/bpf/netd_shared
+    loader,             // (U+) fs_bpf_loader        /sys/fs/bpf/loader
+                        // on T due to lack of sepolicy/genfscon rules it behaves simply as 'fs_bpf'
+};
 
-#ifndef __ANDROID_APEX__
-#error "NetBpfLoad must be compiled into the Tethering Mainline Module APEX"
-#endif
+static constexpr domain AllDomains[] = {
+    domain::unspecified,
+    domain::tethering,
+    domain::net_private,
+    domain::net_shared,
+    domain::netd_readonly,
+    domain::netd_shared,
+    domain::loader,
+};
 
-// We want to be able to run time enforce minimum kernel versions,
-// which means we can't just assume the minimum applies,
-// for this reason the value of 'minSupportedKernelVer'
-// should be 0 for APEX/mainline builds.
-static_assert(!minSupportedKernelVer, "NetBpfLoad must not assume min kver");
+static constexpr bool specified(domain d) {
+    return d != domain::unspecified;
+}
+
+struct Location {
+    const char* const dir = "";
+    const char* const prefix = "";
+    const bool t_plus = true;
+};
 
 // Returns the build type string (from ro.build.type).
 const std::string& getBuildType() {
@@ -135,10 +147,119 @@ inline bool isUserdebug() {
     return getBuildType() == "userdebug";
 }
 
+#define BPF_FS_PATH "/sys/fs/bpf/"
+
 static unsigned int page_size = static_cast<unsigned int>(getpagesize());
 
+constexpr const char* lookupSelinuxContext(const domain d) {
+    switch (d) {
+        case domain::unspecified:   return "";
+        case domain::tethering:     return "fs_bpf_tethering";
+        case domain::net_private:   return "fs_bpf_net_private";
+        case domain::net_shared:    return "fs_bpf_net_shared";
+        case domain::netd_readonly: return "fs_bpf_netd_readonly";
+        case domain::netd_shared:   return "fs_bpf_netd_shared";
+        case domain::loader:        return "fs_bpf_loader";
+    }
+}
+
+domain getDomainFromSelinuxContext(const char s[BPF_SELINUX_CONTEXT_CHAR_ARRAY_SIZE]) {
+    for (domain d : AllDomains) {
+        // Not sure how to enforce this at compile time, so abort() bpfloader at boot instead
+        if (strlen(lookupSelinuxContext(d)) >= BPF_SELINUX_CONTEXT_CHAR_ARRAY_SIZE) abort();
+        if (!strncmp(s, lookupSelinuxContext(d), BPF_SELINUX_CONTEXT_CHAR_ARRAY_SIZE)) return d;
+    }
+    ALOGE("unrecognized selinux_context '%-32s'", s);
+    // Note: we *can* just abort() here as we only load bpf .o files shipped
+    // in the same mainline module / apex as NetBpfLoad itself.
+    abort();
+}
+
+constexpr const char* lookupPinSubdir(const domain d, const char* const unspecified = "") {
+    switch (d) {
+        case domain::unspecified:   return unspecified;
+        case domain::tethering:     return "tethering/";
+        case domain::net_private:   return "net_private/";
+        case domain::net_shared:    return "net_shared/";
+        case domain::netd_readonly: return "netd_readonly/";
+        case domain::netd_shared:   return "netd_shared/";
+        case domain::loader:        return "loader/";
+    }
+};
+
+domain getDomainFromPinSubdir(const char s[BPF_PIN_SUBDIR_CHAR_ARRAY_SIZE]) {
+    for (domain d : AllDomains) {
+        // Not sure how to enforce this at compile time, so abort() bpfloader at boot instead
+        if (strlen(lookupPinSubdir(d)) >= BPF_PIN_SUBDIR_CHAR_ARRAY_SIZE) abort();
+        if (!strncmp(s, lookupPinSubdir(d), BPF_PIN_SUBDIR_CHAR_ARRAY_SIZE)) return d;
+    }
+    ALOGE("unrecognized pin_subdir '%-32s'", s);
+    // Note: we *can* just abort() here as we only load bpf .o files shipped
+    // in the same mainline module / apex as NetBpfLoad itself.
+    abort();
+}
+
+static string pathToObjName(const string& path) {
+    // extract everything after the final slash, ie. this is the filename 'foo@1.o' or 'bar.o'
+    string filename = Split(path, "/").back();
+    // strip off everything from the final period onwards (strip '.o' suffix), ie. 'foo@1' or 'bar'
+    string name = filename.substr(0, filename.find_last_of('.'));
+    // strip any potential @1 suffix, this will leave us with just 'foo' or 'bar'
+    // this can be used to provide duplicate programs (mux based on the bpfloader version)
+    return name.substr(0, name.find_last_of('@'));
+}
+
 typedef struct {
-    string program_name;
+    const char* name;
+    enum bpf_prog_type type;
+    enum bpf_attach_type attach_type;
+} sectionType;
+
+/*
+ * Map section name prefixes to program types, the section name will be:
+ *   SECTION(<prefix>/<name-of-program>)
+ * For example:
+ *   SECTION("tracepoint/sched_switch_func") where sched_switch_funcs
+ * is the name of the program, and tracepoint is the type.
+ *
+ * However, be aware that you should not be directly using the SECTION() macro.
+ * Instead use the DEFINE_(BPF|XDP)_(PROG|MAP)... & LICENSE macros.
+ *
+ * Programs shipped inside the tethering apex should be limited to networking stuff,
+ * as KPROBE, PERF_EVENT, TRACEPOINT are dangerous to use from mainline updatable code,
+ * since they are less stable abi/api and may conflict with platform uses of bpf.
+ */
+sectionType sectionNameTypes[] = {
+        {"bind4/",             BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_BIND},
+        {"bind6/",             BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET6_BIND},
+        {"cgroupskb/",         BPF_PROG_TYPE_CGROUP_SKB},
+        {"cgroupsock/",        BPF_PROG_TYPE_CGROUP_SOCK},
+        {"cgroupsockcreate/",  BPF_PROG_TYPE_CGROUP_SOCK,      BPF_CGROUP_INET_SOCK_CREATE},
+        {"cgroupsockrelease/", BPF_PROG_TYPE_CGROUP_SOCK,      BPF_CGROUP_INET_SOCK_RELEASE},
+        {"connect4/",          BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT},
+        {"connect6/",          BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET6_CONNECT},
+        {"egress/",            BPF_PROG_TYPE_CGROUP_SKB,       BPF_CGROUP_INET_EGRESS},
+        {"getsockopt/",        BPF_PROG_TYPE_CGROUP_SOCKOPT,   BPF_CGROUP_GETSOCKOPT},
+        {"ingress/",           BPF_PROG_TYPE_CGROUP_SKB,       BPF_CGROUP_INET_INGRESS},
+        {"postbind4/",         BPF_PROG_TYPE_CGROUP_SOCK,      BPF_CGROUP_INET4_POST_BIND},
+        {"postbind6/",         BPF_PROG_TYPE_CGROUP_SOCK,      BPF_CGROUP_INET6_POST_BIND},
+        {"recvmsg4/",          BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP4_RECVMSG},
+        {"recvmsg6/",          BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP6_RECVMSG},
+        {"schedact/",          BPF_PROG_TYPE_SCHED_ACT},
+        {"schedcls/",          BPF_PROG_TYPE_SCHED_CLS},
+        {"sendmsg4/",          BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP4_SENDMSG},
+        {"sendmsg6/",          BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP6_SENDMSG},
+        {"setsockopt/",        BPF_PROG_TYPE_CGROUP_SOCKOPT,   BPF_CGROUP_SETSOCKOPT},
+        {"skfilter/",          BPF_PROG_TYPE_SOCKET_FILTER},
+        {"sockops/",           BPF_PROG_TYPE_SOCK_OPS,         BPF_CGROUP_SOCK_OPS},
+        {"sysctl",             BPF_PROG_TYPE_CGROUP_SYSCTL,    BPF_CGROUP_SYSCTL},
+        {"xdp/",               BPF_PROG_TYPE_XDP},
+};
+
+typedef struct {
+    enum bpf_prog_type type;
+    enum bpf_attach_type attach_type;
+    string name;
     vector<char> data;
     vector<char> rel_data;
     optional<struct bpf_prog_def> prog_def;
@@ -146,278 +267,295 @@ typedef struct {
     unique_fd prog_fd; // fd after loading
 } codeSection;
 
-struct ElfObject {
-    const char * path;
-    ifstream file;
+static int readElfHeader(ifstream& elfFile, Elf64_Ehdr* eh) {
+    elfFile.seekg(0);
+    if (elfFile.fail()) return -1;
 
-    ElfObject(const char* elfPath) : path(elfPath), file(path, ios::in | ios::binary) {
-        if (!file.is_open()) abort();
-    }
+    if (!elfFile.read((char*)eh, sizeof(*eh))) return -1;
 
-    int readElfHeader(Elf64_Ehdr* eh) {
-        file.seekg(0);
-        if (file.fail()) return -1;
+    return 0;
+}
 
-        if (!file.read((char*)eh, sizeof(*eh))) return -1;
+// Reads all section header tables into an Shdr array
+static int readSectionHeadersAll(ifstream& elfFile, vector<Elf64_Shdr>& shTable) {
+    Elf64_Ehdr eh;
+    int ret = 0;
 
-        return 0;
-    }
+    ret = readElfHeader(elfFile, &eh);
+    if (ret) return ret;
 
-    // Reads all section header tables into an Shdr array
-    int readSectionHeadersAll(vector<Elf64_Shdr>& shTable) {
-        Elf64_Ehdr eh;
-        int ret = 0;
+    elfFile.seekg(eh.e_shoff);
+    if (elfFile.fail()) return -1;
 
-        ret = readElfHeader(&eh);
-        if (ret) return ret;
+    // Read shdr table entries
+    shTable.resize(eh.e_shnum);
 
-        file.seekg(eh.e_shoff);
-        if (file.fail()) return -1;
+    if (!elfFile.read((char*)shTable.data(), (eh.e_shnum * eh.e_shentsize))) return -ENOMEM;
 
-        // Read shdr table entries
-        shTable.resize(eh.e_shnum);
-
-        if (!file.read((char*)shTable.data(), (eh.e_shnum * eh.e_shentsize))) return -ENOMEM;
-
-        return 0;
-    }
-
-    // Read a section by its index - for ex to get sec hdr strtab blob
-    int readSectionByIdx(int id, vector<char>& sec) {
-        vector<Elf64_Shdr> shTable;
-        int ret = readSectionHeadersAll(shTable);
-        if (ret) return ret;
-
-        file.seekg(shTable[id].sh_offset);
-        if (file.fail()) return -1;
-
-        sec.resize(shTable[id].sh_size);
-        if (!file.read(sec.data(), shTable[id].sh_size)) return -1;
-
-        return 0;
-    }
-
-    // Read whole section header string table
-    int readSectionHeaderStrtab(vector<char>& strtab) {
-        Elf64_Ehdr eh;
-        int ret = readElfHeader(&eh);
-        if (ret) return ret;
-
-        ret = readSectionByIdx(eh.e_shstrndx, strtab);
-        if (ret) return ret;
-
-        return 0;
-    }
-
-    // Get name from offset in strtab
-    int getSymName(int nameOff, string& name) {
-        int ret;
-        vector<char> secStrTab;
-
-        ret = readSectionHeaderStrtab(secStrTab);
-        if (ret) return ret;
-
-        if (nameOff >= (int)secStrTab.size()) return -1;
-
-        name = string((char*)secStrTab.data() + nameOff);
-        return 0;
-    }
-
-    // Reads a full section by name - example to get the GPL license
-    template <typename T>
-    int readSectionByName(const char* name, vector<T>& data) {
-        vector<char> secStrTab;
-        vector<Elf64_Shdr> shTable;
-        int ret;
-
-        ret = readSectionHeadersAll(shTable);
-        if (ret) return ret;
-
-        ret = readSectionHeaderStrtab(secStrTab);
-        if (ret) return ret;
-
-        for (int i = 0; i < (int)shTable.size(); i++) {
-            char* secname = secStrTab.data() + shTable[i].sh_name;
-            if (!secname) continue;
-
-            if (!strcmp(secname, name)) {
-                file.seekg(shTable[i].sh_offset);
-                if (file.fail()) return -1;
-
-                if (shTable[i].sh_size % sizeof(T)) return -1;
-                data.resize(shTable[i].sh_size / sizeof(T));
-                if (!file.read(reinterpret_cast<char*>(data.data()), shTable[i].sh_size))
-                    return -1;
-
-                return 0;
-            }
-        }
-        return -2;
-    }
-
-    int readSectionByType(int type, vector<char>& data) {
-        int ret;
-        vector<Elf64_Shdr> shTable;
-
-        ret = readSectionHeadersAll(shTable);
-        if (ret) return ret;
-
-        for (int i = 0; i < (int)shTable.size(); i++) {
-            if ((int)shTable[i].sh_type != type) continue;
-
-            file.seekg(shTable[i].sh_offset);
-            if (file.fail()) return -1;
-
-            data.resize(shTable[i].sh_size);
-            if (!file.read(data.data(), shTable[i].sh_size)) return -1;
-
-            return 0;
-        }
-        return -2;
-    }
-
-    static bool symCompare(Elf64_Sym a, Elf64_Sym b) {
-        return (a.st_value < b.st_value);
-    }
-
-    int readSymTab(int sort, vector<Elf64_Sym>& data) {
-        int ret, numElems;
-        Elf64_Sym* buf;
-        vector<char> secData;
-
-        ret = readSectionByType(SHT_SYMTAB, secData);
-        if (ret) return ret;
-
-        buf = (Elf64_Sym*)secData.data();
-        numElems = (secData.size() / sizeof(Elf64_Sym));
-        data.assign(buf, buf + numElems);
-
-        if (sort) std::sort(data.begin(), data.end(), symCompare);
-        return 0;
-    }
-
-    int getSectionSymNames(const string& sectionName, vector<string>& names,
-                           optional<unsigned> symbolType = std::nullopt) {
-        int ret;
-        string name;
-        vector<Elf64_Sym> symtab;
-        vector<Elf64_Shdr> shTable;
-
-        ret = readSymTab(1 /* sort */, symtab);
-        if (ret) return ret;
-
-        // Get index of section
-        ret = readSectionHeadersAll(shTable);
-        if (ret) return ret;
-
-        int sec_idx = -1;
-        for (int i = 0; i < (int)shTable.size(); i++) {
-            ret = getSymName(shTable[i].sh_name, name);
-            if (ret) return ret;
-
-            if (!name.compare(sectionName)) {
-                sec_idx = i;
-                break;
-            }
-        }
-
-        // No section found with matching name
-        if (sec_idx == -1) {
-            ALOGW("No %s section could be found in elf object", sectionName.c_str());
-            return -1;
-        }
-
-        for (int i = 0; i < (int)symtab.size(); i++) {
-            if (symbolType.has_value() && ELF_ST_TYPE(symtab[i].st_info) != symbolType) continue;
-
-            if (symtab[i].st_shndx == sec_idx) {
-                string s;
-                ret = getSymName(symtab[i].st_name, s);
-                if (ret) return ret;
-                names.push_back(s);
-            }
-        }
-
-        return 0;
-    }
-
-    int getSymNameByIdx(int index, string& name) {
-        vector<Elf64_Sym> symtab;
-        int ret = 0;
-
-        ret = readSymTab(0 /* !sort */, symtab);
-        if (ret) return ret;
-
-        if (index >= (int)symtab.size()) return -1;
-
-        return getSymName(symtab[index].st_name, name);
-    }
-
-    int getSymOffsetByName(const char *name, int *off) {
-        vector<Elf64_Sym> symtab;
-        int ret = readSymTab(1 /* sort */, symtab);
-        if (ret) return ret;
-        for (int i = 0; i < (int)symtab.size(); i++) {
-            string s;
-            ret = getSymName(symtab[i].st_name, s);
-            if (ret) continue;
-            if (!strcmp(s.c_str(), name)) {
-                *off = symtab[i].st_value;
-                return 0;
-            }
-        }
-        return -1;
-    }
-};
+    return 0;
+}
 
 // Read a section by its index - for ex to get sec hdr strtab blob
-int readCodeSections(ElfObject& elfObj, vector<codeSection>& cs) {
+static int readSectionByIdx(ifstream& elfFile, int id, vector<char>& sec) {
+    vector<Elf64_Shdr> shTable;
+    int ret = readSectionHeadersAll(elfFile, shTable);
+    if (ret) return ret;
+
+    elfFile.seekg(shTable[id].sh_offset);
+    if (elfFile.fail()) return -1;
+
+    sec.resize(shTable[id].sh_size);
+    if (!elfFile.read(sec.data(), shTable[id].sh_size)) return -1;
+
+    return 0;
+}
+
+// Read whole section header string table
+static int readSectionHeaderStrtab(ifstream& elfFile, vector<char>& strtab) {
+    Elf64_Ehdr eh;
+    int ret = readElfHeader(elfFile, &eh);
+    if (ret) return ret;
+
+    ret = readSectionByIdx(elfFile, eh.e_shstrndx, strtab);
+    if (ret) return ret;
+
+    return 0;
+}
+
+// Get name from offset in strtab
+static int getSymName(ifstream& elfFile, int nameOff, string& name) {
+    int ret;
+    vector<char> secStrTab;
+
+    ret = readSectionHeaderStrtab(elfFile, secStrTab);
+    if (ret) return ret;
+
+    if (nameOff >= (int)secStrTab.size()) return -1;
+
+    name = string((char*)secStrTab.data() + nameOff);
+    return 0;
+}
+
+// Reads a full section by name - example to get the GPL license
+static int readSectionByName(const char* name, ifstream& elfFile, vector<char>& data) {
+    vector<char> secStrTab;
+    vector<Elf64_Shdr> shTable;
+    int ret;
+
+    ret = readSectionHeadersAll(elfFile, shTable);
+    if (ret) return ret;
+
+    ret = readSectionHeaderStrtab(elfFile, secStrTab);
+    if (ret) return ret;
+
+    for (int i = 0; i < (int)shTable.size(); i++) {
+        char* secname = secStrTab.data() + shTable[i].sh_name;
+        if (!secname) continue;
+
+        if (!strcmp(secname, name)) {
+            vector<char> dataTmp;
+            dataTmp.resize(shTable[i].sh_size);
+
+            elfFile.seekg(shTable[i].sh_offset);
+            if (elfFile.fail()) return -1;
+
+            if (!elfFile.read((char*)dataTmp.data(), shTable[i].sh_size)) return -1;
+
+            data = dataTmp;
+            return 0;
+        }
+    }
+    return -2;
+}
+
+unsigned int readSectionUint(const char* name, ifstream& elfFile) {
+    vector<char> theBytes;
+    int ret = readSectionByName(name, elfFile, theBytes);
+    if (ret) {
+        ALOGE("Couldn't find section %s.", name);
+        abort();
+    } else if (theBytes.size() < sizeof(unsigned int)) {
+        ALOGE("Section %s is too short.", name);
+        abort();
+    } else {
+        // decode first 4 bytes as LE32 uint, there will likely be more bytes due to alignment.
+        unsigned int value = static_cast<unsigned char>(theBytes[3]);
+        value <<= 8;
+        value += static_cast<unsigned char>(theBytes[2]);
+        value <<= 8;
+        value += static_cast<unsigned char>(theBytes[1]);
+        value <<= 8;
+        value += static_cast<unsigned char>(theBytes[0]);
+        ALOGD("Section %s value is %u [0x%x]", name, value, value);
+        return value;
+    }
+}
+
+static int readSectionByType(ifstream& elfFile, int type, vector<char>& data) {
+    int ret;
+    vector<Elf64_Shdr> shTable;
+
+    ret = readSectionHeadersAll(elfFile, shTable);
+    if (ret) return ret;
+
+    for (int i = 0; i < (int)shTable.size(); i++) {
+        if ((int)shTable[i].sh_type != type) continue;
+
+        vector<char> dataTmp;
+        dataTmp.resize(shTable[i].sh_size);
+
+        elfFile.seekg(shTable[i].sh_offset);
+        if (elfFile.fail()) return -1;
+
+        if (!elfFile.read((char*)dataTmp.data(), shTable[i].sh_size)) return -1;
+
+        data = dataTmp;
+        return 0;
+    }
+    return -2;
+}
+
+static bool symCompare(Elf64_Sym a, Elf64_Sym b) {
+    return (a.st_value < b.st_value);
+}
+
+static int readSymTab(ifstream& elfFile, int sort, vector<Elf64_Sym>& data) {
+    int ret, numElems;
+    Elf64_Sym* buf;
+    vector<char> secData;
+
+    ret = readSectionByType(elfFile, SHT_SYMTAB, secData);
+    if (ret) return ret;
+
+    buf = (Elf64_Sym*)secData.data();
+    numElems = (secData.size() / sizeof(Elf64_Sym));
+    data.assign(buf, buf + numElems);
+
+    if (sort) std::sort(data.begin(), data.end(), symCompare);
+    return 0;
+}
+
+static enum bpf_prog_type getSectionType(string& name) {
+    for (auto& snt : sectionNameTypes)
+        if (StartsWith(name, snt.name)) return snt.type;
+
+    return BPF_PROG_TYPE_UNSPEC;
+}
+
+static int readProgDefs(ifstream& elfFile, vector<struct bpf_prog_def>& pd) {
+    vector<char> pdData;
+    int ret = readSectionByName("progs", elfFile, pdData);
+    if (ret) return ret;
+
+    if (pdData.size() % sizeof(struct bpf_prog_def)) {
+        ALOGE("readProgDefs failed due to improper sized progs section, %zu %% %zu != 0",
+              pdData.size(), sizeof(struct bpf_prog_def));
+        return -1;
+    };
+
+    pd.resize(pdData.size() / sizeof(struct bpf_prog_def));
+
+    const char* dataPtr = pdData.data();
+    for (auto& p : pd) {
+        // Copy the structure from the ELF file and move to the next one.
+        memcpy(&p, dataPtr, sizeof(struct bpf_prog_def));
+        dataPtr += sizeof(struct bpf_prog_def);
+    }
+    return 0;
+}
+
+static int getSectionSymNames(ifstream& elfFile, const string& sectionName, vector<string>& names,
+                              optional<unsigned> symbolType = std::nullopt) {
+    int ret;
+    string name;
+    vector<Elf64_Sym> symtab;
+    vector<Elf64_Shdr> shTable;
+
+    ret = readSymTab(elfFile, 1 /* sort */, symtab);
+    if (ret) return ret;
+
+    // Get index of section
+    ret = readSectionHeadersAll(elfFile, shTable);
+    if (ret) return ret;
+
+    int sec_idx = -1;
+    for (int i = 0; i < (int)shTable.size(); i++) {
+        ret = getSymName(elfFile, shTable[i].sh_name, name);
+        if (ret) return ret;
+
+        if (!name.compare(sectionName)) {
+            sec_idx = i;
+            break;
+        }
+    }
+
+    // No section found with matching name
+    if (sec_idx == -1) {
+        ALOGW("No %s section could be found in elf object", sectionName.c_str());
+        return -1;
+    }
+
+    for (int i = 0; i < (int)symtab.size(); i++) {
+        if (symbolType.has_value() && ELF_ST_TYPE(symtab[i].st_info) != symbolType) continue;
+
+        if (symtab[i].st_shndx == sec_idx) {
+            string s;
+            ret = getSymName(elfFile, symtab[i].st_name, s);
+            if (ret) return ret;
+            names.push_back(s);
+        }
+    }
+
+    return 0;
+}
+
+// Read a section by its index - for ex to get sec hdr strtab blob
+static int readCodeSections(ifstream& elfFile, vector<codeSection>& cs) {
     vector<Elf64_Shdr> shTable;
     int entries, ret = 0;
 
-    ret = elfObj.readSectionHeadersAll(shTable);
+    ret = readSectionHeadersAll(elfFile, shTable);
     if (ret) return ret;
     entries = shTable.size();
 
     vector<struct bpf_prog_def> pd;
-    ret = elfObj.readSectionByName(".android_progs", pd);
+    ret = readProgDefs(elfFile, pd);
     if (ret) return ret;
     vector<string> progDefNames;
-    ret = elfObj.getSectionSymNames(".android_progs", progDefNames);
+    ret = getSectionSymNames(elfFile, "progs", progDefNames);
     if (!pd.empty() && ret) return ret;
 
     for (int i = 0; i < entries; i++) {
         string name;
         codeSection cs_temp;
+        cs_temp.type = BPF_PROG_TYPE_UNSPEC;
 
-        ret = elfObj.getSymName(shTable[i].sh_name, name);
+        ret = getSymName(elfFile, shTable[i].sh_name, name);
         if (ret) return ret;
 
-        // all we want to process is sections FOO/BAR, but:
-        // - section 0 has an empty name (experimentally observed)
-        // - .relFOO/BAR would break us later (relocations)
-        // - 'license' is special, but doesn't have a /
-        if (name[0] == '.') continue;
+        enum bpf_prog_type ptype = getSectionType(name);
 
-        // Find the first slash
-        size_t first_slash_pos = name.find('/');
+        if (ptype == BPF_PROG_TYPE_UNSPEC) continue;
 
-        // Ignore sections without a /  (basically 'license' section)
-        if (first_slash_pos == std::string::npos) continue;
+        // This must be done before '/' is replaced with '_'.
+        for (auto& snt : sectionNameTypes)
+            if (StartsWith(name, snt.name)) cs_temp.attach_type = snt.attach_type;
 
         string oldName = name;
-        name[first_slash_pos] = '_';
 
-        if (name.find('/') != std::string::npos) abort(); // There should only be one!
+        // convert all slashes to underscores
+        std::replace(name.begin(), name.end(), '/', '_');
 
-        ret = elfObj.readSectionByIdx(i, cs_temp.data);
+        cs_temp.type = ptype;
+        cs_temp.name = name;
+
+        ret = readSectionByIdx(elfFile, i, cs_temp.data);
         if (ret) return ret;
         ALOGV("Loaded code section %d (%s)", i, name.c_str());
 
         vector<string> csSymNames;
-        ret = elfObj.getSectionSymNames(oldName, csSymNames, STT_FUNC);
+        ret = getSectionSymNames(elfFile, oldName, csSymNames, STT_FUNC);
         if (ret || !csSymNames.size()) return ret;
-        cs_temp.program_name = csSymNames[0];
         for (size_t j = 0; j < progDefNames.size(); ++j) {
             if (!progDefNames[j].compare(csSymNames[0] + "_def")) {
                 cs_temp.prog_def = pd[j];
@@ -425,15 +563,13 @@ int readCodeSections(ElfObject& elfObj, vector<codeSection>& cs) {
             }
         }
 
-        if (!cs_temp.prog_def) abort();
-
         // Check for rel section
         if (cs_temp.data.size() > 0 && i < entries) {
-            ret = elfObj.getSymName(shTable[i + 1].sh_name, name);
+            ret = getSymName(elfFile, shTable[i + 1].sh_name, name);
             if (ret) return ret;
 
             if (name == (".rel" + oldName)) {
-                ret = elfObj.readSectionByIdx(i + 1, cs_temp.rel_data);
+                ret = readSectionByIdx(elfFile, i + 1, cs_temp.rel_data);
                 if (ret) return ret;
                 ALOGV("Loaded relo section %d (%s)", i, name.c_str());
             }
@@ -447,12 +583,19 @@ int readCodeSections(ElfObject& elfObj, vector<codeSection>& cs) {
     return 0;
 }
 
-static unsigned int sanitizeMapFlags(unsigned int map_flags) {
-    if (!isAtLeastKernelVersion(5, 10)) map_flags &= ~BPF_F_MMAPABLE;
-    return map_flags;
+static int getSymNameByIdx(ifstream& elfFile, int index, string& name) {
+    vector<Elf64_Sym> symtab;
+    int ret = 0;
+
+    ret = readSymTab(elfFile, 0 /* !sort */, symtab);
+    if (ret) return ret;
+
+    if (index >= (int)symtab.size()) return -1;
+
+    return getSymName(elfFile, symtab[index].st_name, name);
 }
 
-static bool mapMatchesExpectations(const unique_fd& fd,
+static bool mapMatchesExpectations(const unique_fd& fd, const string& mapName,
                                    const struct bpf_map_def& mapDef, const enum bpf_map_type type) {
     // bpfGetFd... family of functions require at minimum a 4.14 kernel,
     // so on 4.9-T kernels just pretend the map matches our expectations.
@@ -460,7 +603,7 @@ static bool mapMatchesExpectations(const unique_fd& fd,
     // This is because the primary failure mode we're trying to detect here
     // is either a source code misconfiguration (which is likely kernel independent)
     // or a newly introduced kernel feature/bug (which is unlikely to get backported to 4.9).
-    if (!isAtLeastKernelVersion(4, 14)) return true;
+    if (!isAtLeastKernelVersion(4, 14, 0)) return true;
 
     // Assuming fd is a valid Bpf Map file descriptor then
     // all the following should always succeed on a 4.14+ kernel.
@@ -474,7 +617,7 @@ static bool mapMatchesExpectations(const unique_fd& fd,
 
     // DEVMAPs are readonly from the bpf program side's point of view, as such
     // the kernel in kernel/bpf/devmap.c dev_map_init_map() will set the flag
-    unsigned int desired_map_flags = sanitizeMapFlags(mapDef.map_flags);
+    int desired_map_flags = (int)mapDef.map_flags;
     if (type == BPF_MAP_TYPE_DEVMAP || type == BPF_MAP_TYPE_DEVMAP_HASH)
         desired_map_flags |= BPF_F_RDONLY_PROG;
 
@@ -497,19 +640,18 @@ static bool mapMatchesExpectations(const unique_fd& fd,
         (fd_key_size == (int)mapDef.key_size) &&
         (fd_value_size == (int)mapDef.value_size) &&
         (fd_max_entries == (int)desired_max_entries) &&
-        (fd_map_flags == (int)desired_map_flags)) {
+        (fd_map_flags == desired_map_flags)) {
         return true;
     }
 
-    ALOGE("bpf map name %s mismatch: desired/found (errno: %d): "
+    ALOGE("bpf map name %s mismatch: desired/found: "
           "type:%d/%d key:%u/%d value:%u/%d entries:%u/%d flags:%u/%d",
-          mapDef.name(), errno, type, fd_type, mapDef.key_size, fd_key_size,
-          mapDef.value_size, fd_value_size, mapDef.max_entries, fd_max_entries,
-          desired_map_flags, fd_map_flags);
+          mapName.c_str(), type, fd_type, mapDef.key_size, fd_key_size, mapDef.value_size,
+          fd_value_size, mapDef.max_entries, fd_max_entries, desired_map_flags, fd_map_flags);
     return false;
 }
 
-static int setBtfDatasecSize(ElfObject &elfObj, struct btf *btf,
+static int setBtfDatasecSize(ifstream &elfFile, struct btf *btf,
                              struct btf_type *bt) {
     const char *name = btf__name_by_offset(btf, bt->name_off);
     if (!name) {
@@ -518,7 +660,7 @@ static int setBtfDatasecSize(ElfObject &elfObj, struct btf *btf,
     }
 
     vector<char> data;
-    int ret = elfObj.readSectionByName(name, data);
+    int ret = readSectionByName(name, elfFile, data);
     if (ret) {
         ALOGE("Couldn't read section %s, ret: %d", name, ret);
         return ret;
@@ -527,7 +669,23 @@ static int setBtfDatasecSize(ElfObject &elfObj, struct btf *btf,
     return 0;
 }
 
-static int setBtfVarOffset(ElfObject &elfObj, struct btf *btf,
+static int getSymOffsetByName(ifstream &elfFile, const char *name, int *off) {
+    vector<Elf64_Sym> symtab;
+    int ret = readSymTab(elfFile, 1 /* sort */, symtab);
+    if (ret) return ret;
+    for (int i = 0; i < (int)symtab.size(); i++) {
+        string s;
+        ret = getSymName(elfFile, symtab[i].st_name, s);
+        if (ret) continue;
+        if (!strcmp(s.c_str(), name)) {
+            *off = symtab[i].st_value;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int setBtfVarOffset(ifstream &elfFile, struct btf *btf,
                            struct btf_type *datasecBt) {
     int i, vars = btf_vlen(datasecBt);
     struct btf_var_secinfo *vsi;
@@ -555,7 +713,7 @@ static int setBtfVarOffset(ElfObject &elfObj, struct btf *btf,
         }
 
         int off;
-        int ret = elfObj.getSymOffsetByName(varName, &off);
+        int ret = getSymOffsetByName(elfFile, varName, &off);
         if (ret) {
             ALOGE("No offset found in symbol table, section: %s, var: %s, ret: %d",
                   datasecName, varName, ret);
@@ -566,81 +724,15 @@ static int setBtfVarOffset(ElfObject &elfObj, struct btf *btf,
     return 0;
 }
 
-#define BTF_INFO_ENC(kind, kind_flag, vlen)                                    \
-    ((!!(kind_flag) << 31) | ((kind) << 24) | ((vlen) & BTF_MAX_VLEN))
-#define BTF_INT_ENC(encoding, bits_offset, nr_bits)                            \
-    ((encoding) << 24 | (bits_offset) << 16 | (nr_bits))
-
-static int sanitizeBtf(struct btf *btf) {
-    for (unsigned int i = 1; i < btf__type_cnt(btf); ++i) {
-        struct btf_type *bt = (struct btf_type *)btf__type_by_id(btf, i);
-
-        // Replace BTF_KIND_VAR (5.2+) with BTF_KIND_INT (4.18+)
-        if (btf_is_var(bt)) {
-            bt->info = BTF_INFO_ENC(BTF_KIND_INT, 0, 0);
-            // using size = 1 is the safest choice, 4 will be too
-            // big and cause kernel BTF validation failure if
-            // original variable took less than 4 bytes
-            bt->size = 1;
-            *(int *)(bt + 1) = BTF_INT_ENC(0, 0, 8);
-            continue;
-        }
-
-        // Replace BTF_KIND_FUNC_PROTO (5.0+) with BTF_KIND_ENUM (4.18+)
-        if (btf_is_func_proto(bt)) {
-            int vlen = btf_vlen(bt);
-            bt->info = BTF_INFO_ENC(BTF_KIND_ENUM, 0, vlen);
-            bt->size = sizeof(__u32); // kernel enforced
-            continue;
-        }
-
-        // Replace BTF_KIND_FUNC (5.0+) with BTF_KIND_TYPEDEF (4.18+)
-        if (btf_is_func(bt)) {
-            bt->info = BTF_INFO_ENC(BTF_KIND_TYPEDEF, 0, 0);
-            continue;
-        }
-
-        // Replace BTF_KIND_DATASEC (5.2+) with BTF_KIND_STRUCT (4.18+)
-        if (btf_is_datasec(bt)) {
-            const struct btf_var_secinfo *v = btf_var_secinfos(bt);
-            struct btf_member *m = btf_members(bt);
-            char *name;
-
-            name = (char *)btf__name_by_offset(btf, bt->name_off);
-            while (*name) {
-                if (*name == '.' || *name == '?') *name = '_';
-                name++;
-            }
-
-            int vlen = btf_vlen(bt);
-            bt->info = BTF_INFO_ENC(BTF_KIND_STRUCT, 0, vlen);
-            for (int j = 0; j < vlen; j++, v++, m++) {
-                // order of field assignments is important
-                m->offset = v->offset * 8;
-                m->type = v->type;
-                // preserve variable name as member name
-                const struct btf_type *vt = btf__type_by_id(btf, v->type);
-                m->name_off = vt->name_off;
-            }
-        }
-    }
-    return 0;
-}
-
-static int loadBtf(ElfObject &elfObj, struct btf *btf) {
+static int loadBtf(ifstream &elfFile, struct btf *btf) {
     int ret;
     for (unsigned int i = 1; i < btf__type_cnt(btf); ++i) {
         struct btf_type *bt = (struct btf_type *)btf__type_by_id(btf, i);
         if (!btf_is_datasec(bt)) continue;
-        ret = setBtfDatasecSize(elfObj, btf, bt);
+        ret = setBtfDatasecSize(elfFile, btf, bt);
         if (ret) return ret;
-        ret = setBtfVarOffset(elfObj, btf, bt);
+        ret = setBtfVarOffset(elfFile, btf, bt);
         if (ret) return ret;
-    }
-
-    if (!isAtLeastKernelVersion(5, 10)) {
-        // Likely unnecessary on kernel 5.4 but untested.
-        sanitizeBtf(btf);
     }
 
     ret = btf__load_into_kernel(btf);
@@ -734,99 +826,43 @@ static bool isBtfSupported(enum bpf_map_type type) {
     return type != BPF_MAP_TYPE_DEVMAP_HASH && type != BPF_MAP_TYPE_RINGBUF;
 }
 
-static int pinMap(const borrowed_fd& fd, const struct bpf_map_def& mapDef) {
-        int ret;
-        if (mapDef.create_location[0]) {
-            ret = bpfFdPin(fd, mapDef.create_location);
-            if (ret) {
-                const int err = errno;
-                ALOGE("create %s -> %d [%d:%s]", mapDef.create_location, ret, err, strerror(err));
-                return -err;
-            }
-            ret = renameat2(AT_FDCWD, mapDef.create_location,
-                            AT_FDCWD, mapDef.pin_location, RENAME_NOREPLACE);
-            if (ret) {
-                const int err = errno;
-                ALOGE("rename %s %s -> %d [%d:%s]", mapDef.create_location, mapDef.pin_location, ret,
-                      err, strerror(err));
-                return -err;
-            }
-        } else {
-            ret = bpfFdPin(fd, mapDef.pin_location);
-            if (ret) {
-                const int err = errno;
-                ALOGE("pin %s -> %d [%d:%s]", mapDef.pin_location, ret, err, strerror(err));
-                return -err;
-            }
-        }
-        ret = chmod(mapDef.pin_location, mapDef.mode);
-        if (ret) {
-            const int err = errno;
-            ALOGE("chmod(%s, 0%o) = %d [%d:%s]", mapDef.pin_location, mapDef.mode, ret, err,
-                  strerror(err));
-            return -err;
-        }
-        ret = chown(mapDef.pin_location, (uid_t)mapDef.uid, (gid_t)mapDef.gid);
-        if (ret) {
-            const int err = errno;
-            ALOGE("chown(%s, %u, %u) = %d [%d:%s]", mapDef.pin_location, mapDef.uid, mapDef.gid,
-                  ret, err, strerror(err));
-            return -err;
-        }
+static int createMaps(const char* elfPath, ifstream& elfFile, vector<unique_fd>& mapFds,
+                      const char* prefix, const unsigned int bpfloader_ver) {
+    int ret;
+    vector<char> mdData, btfData;
+    vector<struct bpf_map_def> md;
+    vector<string> mapNames;
+    string objName = pathToObjName(string(elfPath));
 
-        if (isAtLeastKernelVersion(4, 14)) {
-            int mapId = bpfGetFdMapId(fd);
-            if (mapId == -1) {
-                const int err = errno;
-                ALOGE("bpfGetFdMapId failed, errno: %d", err);
-                return -err;
-            }
-            ALOGI("map %s id %d", mapDef.pin_location, mapId);
-        }
-        return 0;
-}
+    ret = readSectionByName("maps", elfFile, mdData);
+    if (ret == -2) return 0;  // no maps to read
+    if (ret) return ret;
 
-static bool isMapTypeSupported(enum bpf_map_type type) {
-    if (type == BPF_MAP_TYPE_LPM_TRIE && !isAtLeastKernelVersion(4, 14)) {
-        // On Linux Kernels older than 4.14 this map type doesn't exist - autoskip.
-        return false;
+    if (mdData.size() % sizeof(struct bpf_map_def)) {
+        ALOGE("createMaps failed due to improper sized maps section, %zu %% %zu != 0",
+              mdData.size(), sizeof(struct bpf_map_def));
+        return -1;
+    };
+
+    md.resize(mdData.size() / sizeof(struct bpf_map_def));
+
+    const char* dataPtr = mdData.data();
+    for (auto& m : md) {
+        // Copy the structure from the ELF file and move to the next one.
+        memcpy(&m, dataPtr, sizeof(struct bpf_map_def));
+        dataPtr += sizeof(struct bpf_map_def);
     }
-    return true;
-}
 
-static enum bpf_map_type sanitizeMapType(enum bpf_map_type type) {
-    if (type == BPF_MAP_TYPE_DEVMAP && !isAtLeastKernelVersion(4, 14)) {
-        // On Linux Kernels older than 4.14 this map type doesn't exist, but it can kind
-        // of be approximated: ARRAY has the same userspace api, though it is not usable
-        // by the same ebpf programs.  However, that's okay because the bpf_redirect_map()
-        // helper doesn't exist on 4.9-T anyway (so the bpf program would fail to load,
-        // and thus needs to be tagged as 4.14+ either way), so there's nothing useful you
-        // could do with a DEVMAP anyway (that isn't already provided by an ARRAY)...
-        // Hence using an ARRAY instead of a DEVMAP simply makes life easier for userspace.
-        return BPF_MAP_TYPE_ARRAY;
-    }
-    if (type == BPF_MAP_TYPE_DEVMAP_HASH && !isAtLeastKernelVersion(5, 4)) {
-        // On Linux Kernels older than 5.4 this map type doesn't exist, but it can kind
-        // of be approximated: HASH has the same userspace visible api.
-        // However it cannot be used by ebpf programs in the same way.
-        // Since bpf_redirect_map() only requires 4.14, a program using a DEVMAP_HASH map
-        // would fail to load (due to trying to redirect to a HASH instead of DEVMAP_HASH).
-        // One must thus tag any BPF_MAP_TYPE_DEVMAP_HASH + bpf_redirect_map() using
-        // programs as being 5.4+...
-        return  BPF_MAP_TYPE_HASH;
-    }
-    // No sanitization is required.
-    return type;
-}
+    ret = getSectionSymNames(elfFile, "maps", mapNames);
+    if (ret) return ret;
 
-static int createMaps(ElfObject& elfObj, vector<struct bpf_map_def>& md, vector<unique_fd>& mapFds) {
-    int ret = 0;
-    vector<char> btfData;
     struct btf *btf = NULL;
-    auto btfGuard = base::make_scope_guard([&btf] { if (btf) btf__free(btf); });
-    if (isAtLeastKernelVersion(4, 19)) {
+    auto scopeGuard = base::make_scope_guard([btf] { if (btf) btf__free(btf); });
+    if (isAtLeastKernelVersion(5, 10, 0)) {
+        // Untested on Linux Kernel 5.4, but likely compatible.
         // On Linux Kernels older than 4.18 BPF_BTF_LOAD command doesn't exist.
-        ret = elfObj.readSectionByName(".BTF", btfData);
+        // On Linux Kernels older than 5.2 BTF_KIND_VAR and BTF_KIND_DATASEC don't exist.
+        ret = readSectionByName(".BTF", elfFile, btfData);
         if (ret) {
             ALOGE("Failed to read .BTF section, ret:%d", ret);
             return ret;
@@ -837,45 +873,89 @@ static int createMaps(ElfObject& elfObj, vector<struct bpf_map_def>& md, vector<
             return -errno;
         }
 
-        ret = loadBtf(elfObj, btf);
+        ret = loadBtf(elfFile, btf);
         if (ret) return ret;
     }
 
-    for (unsigned i = 0; i < md.size(); i++) {
-        if (api_level_full < md[i].bpfloader_min_ver) {
-            ALOGD("skipping map %s which requires bpfloader min ver 0x%05x", md[i].name(),
+    unsigned kvers = kernelVersion();
+
+    for (int i = 0; i < (int)mapNames.size(); i++) {
+        if (md[i].zero != 0) abort();
+
+        if (bpfloader_ver < md[i].bpfloader_min_ver) {
+            ALOGD("skipping map %s which requires bpfloader min ver 0x%05x", mapNames[i].c_str(),
                   md[i].bpfloader_min_ver);
             mapFds.push_back(unique_fd());
             continue;
         }
 
-        if (api_level_full >= md[i].bpfloader_max_ver) {
-            ALOGD("skipping map %s which requires bpfloader max ver 0x%05x", md[i].name(),
+        if (bpfloader_ver >= md[i].bpfloader_max_ver) {
+            ALOGD("skipping map %s which requires bpfloader max ver 0x%05x", mapNames[i].c_str(),
                   md[i].bpfloader_max_ver);
             mapFds.push_back(unique_fd());
             continue;
         }
 
-        if (kernelVer < md[i].min_kver) {
+        if (kvers < md[i].min_kver) {
             ALOGD("skipping map %s which requires kernel version 0x%x >= 0x%x",
-                  md[i].name(), kernelVer, md[i].min_kver);
+                  mapNames[i].c_str(), kvers, md[i].min_kver);
             mapFds.push_back(unique_fd());
             continue;
         }
 
-        if (kernelVer >= md[i].max_kver) {
+        if (kvers >= md[i].max_kver) {
             ALOGD("skipping map %s which requires kernel version 0x%x < 0x%x",
-                  md[i].name(), kernelVer, md[i].max_kver);
+                  mapNames[i].c_str(), kvers, md[i].max_kver);
             mapFds.push_back(unique_fd());
             continue;
         }
 
-        if (!isMapTypeSupported(md[i].type)) {
-            ALOGD("skipping unsupported map type(%d): %s", md[i].type, md[i].name());
+        if ((md[i].ignore_on_eng && isEng()) || (md[i].ignore_on_user && isUser()) ||
+            (md[i].ignore_on_userdebug && isUserdebug())) {
+            ALOGD("skipping map %s which is ignored on %s builds", mapNames[i].c_str(),
+                  getBuildType().c_str());
             mapFds.push_back(unique_fd());
             continue;
         }
-        enum bpf_map_type type = sanitizeMapType(md[i].type);
+
+        if ((isArm() && isKernel32Bit() && md[i].ignore_on_arm32) ||
+            (isArm() && isKernel64Bit() && md[i].ignore_on_aarch64) ||
+            (isX86() && isKernel32Bit() && md[i].ignore_on_x86_32) ||
+            (isX86() && isKernel64Bit() && md[i].ignore_on_x86_64) ||
+            (isRiscV() && md[i].ignore_on_riscv64)) {
+            ALOGD("skipping map %s which is ignored on %s", mapNames[i].c_str(),
+                  describeArch());
+            mapFds.push_back(unique_fd());
+            continue;
+        }
+
+        enum bpf_map_type type = md[i].type;
+        if (type == BPF_MAP_TYPE_LPM_TRIE && !isAtLeastKernelVersion(4, 14, 0)) {
+            // On Linux Kernels older than 4.14 this map type doesn't exist - autoskip.
+            ALOGD("skipping LPM_TRIE map %s - requires kver 4.14+", mapNames[i].c_str());
+            mapFds.push_back(unique_fd());
+            continue;
+        }
+        if (type == BPF_MAP_TYPE_DEVMAP && !isAtLeastKernelVersion(4, 14, 0)) {
+            // On Linux Kernels older than 4.14 this map type doesn't exist, but it can kind
+            // of be approximated: ARRAY has the same userspace api, though it is not usable
+            // by the same ebpf programs.  However, that's okay because the bpf_redirect_map()
+            // helper doesn't exist on 4.9-T anyway (so the bpf program would fail to load,
+            // and thus needs to be tagged as 4.14+ either way), so there's nothing useful you
+            // could do with a DEVMAP anyway (that isn't already provided by an ARRAY)...
+            // Hence using an ARRAY instead of a DEVMAP simply makes life easier for userspace.
+            type = BPF_MAP_TYPE_ARRAY;
+        }
+        if (type == BPF_MAP_TYPE_DEVMAP_HASH && !isAtLeastKernelVersion(5, 4, 0)) {
+            // On Linux Kernels older than 5.4 this map type doesn't exist, but it can kind
+            // of be approximated: HASH has the same userspace visible api.
+            // However it cannot be used by ebpf programs in the same way.
+            // Since bpf_redirect_map() only requires 4.14, a program using a DEVMAP_HASH map
+            // would fail to load (due to trying to redirect to a HASH instead of DEVMAP_HASH).
+            // One must thus tag any BPF_MAP_TYPE_DEVMAP_HASH + bpf_redirect_map() using
+            // programs as being 5.4+...
+            type = BPF_MAP_TYPE_HASH;
+        }
 
         // The .h file enforces that this is a power of two, and page size will
         // also always be a power of two, so this logic is actually enough to
@@ -885,29 +965,48 @@ static int createMaps(ElfObject& elfObj, vector<struct bpf_map_def>& md, vector<
             if (max_entries < page_size) max_entries = page_size;
         }
 
+        domain selinux_context = getDomainFromSelinuxContext(md[i].selinux_context);
+        if (specified(selinux_context)) {
+            ALOGV("map %s selinux_context [%-32s] -> %d -> '%s' (%s)", mapNames[i].c_str(),
+                  md[i].selinux_context, static_cast<int>(selinux_context),
+                  lookupSelinuxContext(selinux_context), lookupPinSubdir(selinux_context));
+        }
+
+        domain pin_subdir = getDomainFromPinSubdir(md[i].pin_subdir);
+        if (specified(pin_subdir)) {
+            ALOGV("map %s pin_subdir [%-32s] -> %d -> '%s'", mapNames[i].c_str(), md[i].pin_subdir,
+                  static_cast<int>(pin_subdir), lookupPinSubdir(pin_subdir));
+        }
+
+        // Format of pin location is /sys/fs/bpf/<pin_subdir|prefix>map_<objName>_<mapName>
+        // except that maps shared across .o's have empty <objName>
+        // Note: <objName> refers to the extension-less basename of the .o file (without @ suffix).
+        string mapPinLoc = string(BPF_FS_PATH) + lookupPinSubdir(pin_subdir, prefix) + "map_" +
+                           (md[i].shared ? "" : objName) + "_" + mapNames[i];
+        bool reuse = false;
         unique_fd fd;
         int saved_errno;
 
-        if (access(md[i].pin_location, F_OK) == 0) {
-            fd.reset(mapRetrieveRO(md[i].pin_location));
+        if (access(mapPinLoc.c_str(), F_OK) == 0) {
+            fd.reset(mapRetrieveRO(mapPinLoc.c_str()));
             saved_errno = errno;
-            ALOGD("bpf_create_map reusing map %s, ret: %d", md[i].name(), fd.get());
-            abort();
+            ALOGD("bpf_create_map reusing map %s, ret: %d", mapNames[i].c_str(), fd.get());
+            reuse = true;
         } else {
             union bpf_attr req = {
               .map_type = type,
               .key_size = md[i].key_size,
               .value_size = md[i].value_size,
               .max_entries = max_entries,
-              .map_flags = sanitizeMapFlags(md[i].map_flags),
+              .map_flags = md[i].map_flags,
             };
-            if (isAtLeastKernelVersion(4, 15))
-                strlcpy(req.map_name, md[i].name(), sizeof(req.map_name));
+            if (isAtLeastKernelVersion(4, 15, 0))
+                strlcpy(req.map_name, mapNames[i].c_str(), sizeof(req.map_name));
 
             bool haveBtf = btf && isBtfSupported(type);
             if (haveBtf) {
                 uint32_t kTid, vTid;
-                ret = getKeyValueTids(btf, md[i].name(), md[i].key_size,
+                ret = getKeyValueTids(btf, mapNames[i].c_str(), md[i].key_size,
                                       md[i].value_size, &kTid, &vTid);
                 if (ret) return ret;
                 req.btf_fd = btf__fd(btf);
@@ -919,10 +1018,10 @@ static int createMaps(ElfObject& elfObj, vector<struct bpf_map_def>& md, vector<
             saved_errno = errno;
             if (fd.ok()) {
                 ALOGD("bpf_create_map[%s] btf:%d -> %d",
-                      md[i].name(), haveBtf, fd.get());
+                      mapNames[i].c_str(), haveBtf, fd.get());
             } else {
                 ALOGE("bpf_create_map[%s] btf:%d -> %d errno:%d",
-                      md[i].name(), haveBtf, fd.get(), saved_errno);
+                      mapNames[i].c_str(), haveBtf, fd.get(), saved_errno);
             }
         }
 
@@ -931,10 +1030,59 @@ static int createMaps(ElfObject& elfObj, vector<struct bpf_map_def>& md, vector<
         // When reusing a pinned map, we need to check the map type/sizes/etc match, but for
         // safety (since reuse code path is rare) run these checks even if we just created it.
         // We assume failure is due to pinned map mismatch, hence the 'NOT UNIQUE' return code.
-        if (!mapMatchesExpectations(fd, md[i], type)) return -ENOTUNIQ;
+        if (!mapMatchesExpectations(fd, mapNames[i], md[i], type)) return -ENOTUNIQ;
 
-        ret = pinMap(fd, md[i]);
-        if (ret) return ret;
+        if (!reuse) {
+            if (specified(selinux_context)) {
+                string createLoc = string(BPF_FS_PATH) + lookupPinSubdir(selinux_context) +
+                                   "tmp_map_" + objName + "_" + mapNames[i];
+                ret = bpfFdPin(fd, createLoc.c_str());
+                if (ret) {
+                    const int err = errno;
+                    ALOGE("create %s -> %d [%d:%s]", createLoc.c_str(), ret, err, strerror(err));
+                    return -err;
+                }
+                ret = renameat2(AT_FDCWD, createLoc.c_str(),
+                                AT_FDCWD, mapPinLoc.c_str(), RENAME_NOREPLACE);
+                if (ret) {
+                    const int err = errno;
+                    ALOGE("rename %s %s -> %d [%d:%s]", createLoc.c_str(), mapPinLoc.c_str(), ret,
+                          err, strerror(err));
+                    return -err;
+                }
+            } else {
+                ret = bpfFdPin(fd, mapPinLoc.c_str());
+                if (ret) {
+                    const int err = errno;
+                    ALOGE("pin %s -> %d [%d:%s]", mapPinLoc.c_str(), ret, err, strerror(err));
+                    return -err;
+                }
+            }
+            ret = chmod(mapPinLoc.c_str(), md[i].mode);
+            if (ret) {
+                const int err = errno;
+                ALOGE("chmod(%s, 0%o) = %d [%d:%s]", mapPinLoc.c_str(), md[i].mode, ret, err,
+                      strerror(err));
+                return -err;
+            }
+            ret = chown(mapPinLoc.c_str(), (uid_t)md[i].uid, (gid_t)md[i].gid);
+            if (ret) {
+                const int err = errno;
+                ALOGE("chown(%s, %u, %u) = %d [%d:%s]", mapPinLoc.c_str(), md[i].uid, md[i].gid,
+                      ret, err, strerror(err));
+                return -err;
+            }
+        }
+
+        if (isAtLeastKernelVersion(4, 14, 0)) {
+            int mapId = bpfGetFdMapId(fd);
+            if (mapId == -1) {
+                const int err = errno;
+                ALOGE("bpfGetFdMapId failed, errno: %d", err);
+                return -err;
+            }
+            ALOGI("map %s id %d", mapPinLoc.c_str(), mapId);
+        }
 
         mapFds.push_back(std::move(fd));
     }
@@ -967,9 +1115,13 @@ static void applyRelo(void* insnsPtr, Elf64_Addr offset, int fd) {
     insn->src_reg = BPF_PSEUDO_MAP_FD;
 }
 
-static void applyMapRelo(ElfObject& elfObj, const vector<struct bpf_map_def>& md,
-                         vector<unique_fd> &mapFds, vector<codeSection>& cs) {
-    for (unsigned k = 0; k < cs.size(); k++) {
+static void applyMapRelo(ifstream& elfFile, vector<unique_fd> &mapFds, vector<codeSection>& cs) {
+    vector<string> mapNames;
+
+    int ret = getSectionSymNames(elfFile, "maps", mapNames);
+    if (ret) return;
+
+    for (int k = 0; k != (int)cs.size(); k++) {
         Elf64_Rel* rel = (Elf64_Rel*)(cs[k].rel_data.data());
         int n_rel = cs[k].rel_data.size() / sizeof(*rel);
 
@@ -977,12 +1129,12 @@ static void applyMapRelo(ElfObject& elfObj, const vector<struct bpf_map_def>& md
             int symIndex = ELF64_R_SYM(rel[i].r_info);
             string symName;
 
-            int ret = elfObj.getSymNameByIdx(symIndex, symName);
+            ret = getSymNameByIdx(elfFile, symIndex, symName);
             if (ret) return;
 
             // Find the map fd and apply relo
-            for (unsigned j = 0; j < md.size(); j++) {
-                if (!symName.compare(md[j].name())) {
+            for (int j = 0; j < (int)mapNames.size(); j++) {
+                if (!mapNames[j].compare(symName)) {
                     applyRelo(cs[k].data.data(), rel[i].r_offset, mapFds[j]);
                     break;
                 }
@@ -991,120 +1143,104 @@ static void applyMapRelo(ElfObject& elfObj, const vector<struct bpf_map_def>& md
     }
 }
 
-static int pinProg(const borrowed_fd& fd, const struct bpf_prog_def& progDef) {
-    int ret;
-    if (progDef.create_location[0]) {
-        ret = bpfFdPin(fd, progDef.create_location);
-        if (ret) {
-            const int err = errno;
-            ALOGE("create %s -> %d [%d:%s]", progDef.create_location, ret, err, strerror(err));
-            return -err;
-        }
-        ret = renameat2(AT_FDCWD, progDef.create_location,
-                        AT_FDCWD, progDef.pin_location, RENAME_NOREPLACE);
-        if (ret) {
-            const int err = errno;
-            ALOGE("rename %s %s -> %d [%d:%s]", progDef.create_location, progDef.pin_location, ret,
-                  err, strerror(err));
-            return -err;
-        }
-    } else {
-        ret = bpfFdPin(fd, progDef.pin_location);
-        if (ret) {
-            const int err = errno;
-            ALOGE("create %s -> %d [%d:%s]", progDef.pin_location, ret, err, strerror(err));
-            return -err;
-        }
-    }
-    if (chmod(progDef.pin_location, 0440)) {
-        const int err = errno;
-        ALOGE("chmod %s 0440 -> [%d:%s]", progDef.pin_location, err, strerror(err));
-        return -err;
-    }
-    if (chown(progDef.pin_location, (uid_t)progDef.uid,
-              (gid_t)progDef.gid)) {
-        const int err = errno;
-        ALOGE("chown %s %d %d -> [%d:%s]", progDef.pin_location, progDef.uid,
-              progDef.gid, err, strerror(err));
-        return -err;
-    }
-    return 0;
-}
+static int loadCodeSections(const char* elfPath, vector<codeSection>& cs, const string& license,
+                            const char* prefix, const unsigned int bpfloader_ver) {
+    unsigned kvers = kernelVersion();
 
-static int validateProg(const borrowed_fd& fd, const char* const progPinLoc) {
-    if (!isAtLeastKernelVersion(4, 14)) {
-        return 0;
-    }
-    int progId = bpfGetFdProgId(fd);
-    if (progId == -1) {
-        const int err = errno;
-        ALOGE("bpfGetFdProgId failed, errno: %d", err);
-        return -err;
+    if (!kvers) {
+        ALOGE("unable to get kernel version");
+        return -EINVAL;
     }
 
-    int jitLen = bpfGetFdJitProgLen(fd);
-    if (jitLen == -1) {
-        const int err = errno;
-        ALOGE("bpfGetFdJitProgLen failed, ret: %d", err);
-        return -err;
-    }
+    string objName = pathToObjName(string(elfPath));
 
-    int xlatLen = bpfGetFdXlatProgLen(fd);
-    if (xlatLen == -1) {
-        const int err = errno;
-        ALOGE("bpfGetFdXlatProgLen failed, ret: %d", err);
-        return -err;
-    }
-    ALOGI("prog %s id %d len jit:%d xlat:%d", progPinLoc, progId, jitLen, xlatLen);
-
-    if (!jitLen && api_level_full >= BPFLOADER_MAINLINE_25Q2_VERSION) {
-        ALOGE("Kernel eBPF JIT failure for %s", progPinLoc);
-        return -ENOTSUP;
-    }
-    return 0;
-}
-
-static int loadCodeSections(ElfObject& elfObj, vector<codeSection>& cs, const string& license) {
     for (int i = 0; i < (int)cs.size(); i++) {
         unique_fd& fd = cs[i].prog_fd;
         int ret;
+        string name = cs[i].name;
 
         if (!cs[i].prog_def.has_value()) {
-            ALOGE("[%d] missing program definition! bad bpf.o build?", i);
+            ALOGE("[%d] '%s' missing program definition! bad bpf.o build?", i, name.c_str());
             return -EINVAL;
         }
 
-        ALOGD("cs[%d].name:%s kver in [%x,%x) bpfloader ver in [0x%05x,0x%05x)",
-              i, cs[i].prog_def->name(),
-              cs[i].prog_def->min_kver, cs[i].prog_def->max_kver,
-              cs[i].prog_def->bpfloader_min_ver, cs[i].prog_def->bpfloader_max_ver);
+        unsigned min_kver = cs[i].prog_def->min_kver;
+        unsigned max_kver = cs[i].prog_def->max_kver;
+        ALOGD("cs[%d].name:%s min_kver:%x .max_kver:%x (kvers:%x)", i, name.c_str(), min_kver,
+             max_kver, kvers);
+        if (kvers < min_kver) continue;
+        if (kvers >= max_kver) continue;
 
-        if (kernelVer < cs[i].prog_def->min_kver) continue;
-        if (kernelVer >= cs[i].prog_def->max_kver) continue;
-        if (api_level_full < cs[i].prog_def->bpfloader_min_ver) continue;
-        if (api_level_full >= cs[i].prog_def->bpfloader_max_ver) continue;
+        unsigned bpfMinVer = cs[i].prog_def->bpfloader_min_ver;
+        unsigned bpfMaxVer = cs[i].prog_def->bpfloader_max_ver;
+        domain selinux_context = getDomainFromSelinuxContext(cs[i].prog_def->selinux_context);
+        domain pin_subdir = getDomainFromPinSubdir(cs[i].prog_def->pin_subdir);
+
+        ALOGD("cs[%d].name:%s requires bpfloader version [0x%05x,0x%05x)", i, name.c_str(),
+              bpfMinVer, bpfMaxVer);
+        if (bpfloader_ver < bpfMinVer) continue;
+        if (bpfloader_ver >= bpfMaxVer) continue;
+
+        if ((cs[i].prog_def->ignore_on_eng && isEng()) ||
+            (cs[i].prog_def->ignore_on_user && isUser()) ||
+            (cs[i].prog_def->ignore_on_userdebug && isUserdebug())) {
+            ALOGD("cs[%d].name:%s is ignored on %s builds", i, name.c_str(),
+                  getBuildType().c_str());
+            continue;
+        }
+
+        if ((isArm() && isKernel32Bit() && cs[i].prog_def->ignore_on_arm32) ||
+            (isArm() && isKernel64Bit() && cs[i].prog_def->ignore_on_aarch64) ||
+            (isX86() && isKernel32Bit() && cs[i].prog_def->ignore_on_x86_32) ||
+            (isX86() && isKernel64Bit() && cs[i].prog_def->ignore_on_x86_64) ||
+            (isRiscV() && cs[i].prog_def->ignore_on_riscv64)) {
+            ALOGD("cs[%d].name:%s is ignored on %s", i, name.c_str(), describeArch());
+            continue;
+        }
+
+        if (specified(selinux_context)) {
+            ALOGV("prog %s selinux_context [%-32s] -> %d -> '%s' (%s)", name.c_str(),
+                  cs[i].prog_def->selinux_context, static_cast<int>(selinux_context),
+                  lookupSelinuxContext(selinux_context), lookupPinSubdir(selinux_context));
+        }
+
+        if (specified(pin_subdir)) {
+            ALOGV("prog %s pin_subdir [%-32s] -> %d -> '%s'", name.c_str(),
+                  cs[i].prog_def->pin_subdir, static_cast<int>(pin_subdir),
+                  lookupPinSubdir(pin_subdir));
+        }
+
+        // strip any potential $foo suffix
+        // this can be used to provide duplicate programs
+        // conditionally loaded based on running kernel version
+        name = name.substr(0, name.find_last_of('$'));
 
         bool reuse = false;
-        if (access(cs[i].prog_def->pin_location, F_OK) == 0) {
-            fd.reset(retrieveProgram(cs[i].prog_def->pin_location));
-            ALOGD("New bpf prog load reusing prog %s, ret: %d (%s)", cs[i].prog_def->pin_location, fd.get(),
+        // Format of pin location is
+        // /sys/fs/bpf/<prefix>prog_<objName>_<progName>
+        string progPinLoc = string(BPF_FS_PATH) + lookupPinSubdir(pin_subdir, prefix) + "prog_" +
+                            objName + '_' + string(name);
+        if (access(progPinLoc.c_str(), F_OK) == 0) {
+            fd.reset(retrieveProgram(progPinLoc.c_str()));
+            ALOGD("New bpf prog load reusing prog %s, ret: %d (%s)", progPinLoc.c_str(), fd.get(),
                   !fd.ok() ? std::strerror(errno) : "ok");
             reuse = true;
         } else {
             static char log_buf[1 << 20];  // 1 MiB logging buffer
 
             union bpf_attr req = {
-              .prog_type = cs[i].prog_def->type,
+              .prog_type = cs[i].type,
               .insn_cnt = static_cast<__u32>(cs[i].data.size() / sizeof(struct bpf_insn)),
               .insns = ptr_to_u64(cs[i].data.data()),
               .license = ptr_to_u64(license.c_str()),
               .log_level = 1,
               .log_size = sizeof(log_buf),
               .log_buf = ptr_to_u64(log_buf),
-              .expected_attach_type = cs[i].prog_def->attach_type,
+              .kern_version = kvers,
+              .expected_attach_type = cs[i].attach_type,
             };
-            if (isAtLeastKernelVersion(4, 15))
-                strlcpy(req.prog_name, cs[i].prog_def->name(), sizeof(req.prog_name));
+            if (isAtLeastKernelVersion(4, 15, 0))
+                strlcpy(req.prog_name, cs[i].name.c_str(), sizeof(req.prog_name));
             fd.reset(bpf(BPF_PROG_LOAD, req));
 
             // Kernel should have NULL terminated the log buffer, but force it anyway for safety
@@ -1116,13 +1252,13 @@ static int loadCodeSections(ElfObject& elfObj, vector<codeSection>& cs, const st
 
             bool log_oneline = !strchr(log_buf, '\n');
 
-            ALOGD("BPF_PROG_LOAD call for %s (%s) returned '%s' fd: %d (%s)", elfObj.path,
-                  cs[i].prog_def->name(), log_oneline ? log_buf : "{multiline}",
+            ALOGD("BPF_PROG_LOAD call for %s (%s) returned '%s' fd: %d (%s)", elfPath,
+                  cs[i].name.c_str(), log_oneline ? log_buf : "{multiline}",
                   fd.get(), !fd.ok() ? std::strerror(errno) : "ok");
 
             if (!fd.ok()) {
                 // kernel NULL terminates log_buf, so this checks for non-empty string
-                if (log_buf[0] && !isUser()) {
+                if (log_buf[0]) {
                     vector<string> lines = Split(log_buf, "\n");
 
                     ALOGW("BPF_PROG_LOAD - BEGIN log_buf contents:");
@@ -1132,202 +1268,99 @@ static int loadCodeSections(ElfObject& elfObj, vector<codeSection>& cs, const st
 
                 if (cs[i].prog_def->optional) {
                     ALOGW("failed program %s is marked optional - continuing...",
-                          cs[i].prog_def->name());
+                          cs[i].name.c_str());
                     continue;
                 }
-                ALOGE("non-optional program %s failed to load.", cs[i].prog_def->name());
+                ALOGE("non-optional program %s failed to load.", cs[i].name.c_str());
             }
         }
 
         if (!fd.ok()) return fd.get();
 
         if (!reuse) {
-            ret = pinProg(fd, cs[i].prog_def.value());
-            if (ret) return ret;
+            if (specified(selinux_context)) {
+                string createLoc = string(BPF_FS_PATH) + lookupPinSubdir(selinux_context) +
+                                   "tmp_prog_" + objName + '_' + string(name);
+                ret = bpfFdPin(fd, createLoc.c_str());
+                if (ret) {
+                    const int err = errno;
+                    ALOGE("create %s -> %d [%d:%s]", createLoc.c_str(), ret, err, strerror(err));
+                    return -err;
+                }
+                ret = renameat2(AT_FDCWD, createLoc.c_str(),
+                                AT_FDCWD, progPinLoc.c_str(), RENAME_NOREPLACE);
+                if (ret) {
+                    const int err = errno;
+                    ALOGE("rename %s %s -> %d [%d:%s]", createLoc.c_str(), progPinLoc.c_str(), ret,
+                          err, strerror(err));
+                    return -err;
+                }
+            } else {
+                ret = bpfFdPin(fd, progPinLoc.c_str());
+                if (ret) {
+                    const int err = errno;
+                    ALOGE("create %s -> %d [%d:%s]", progPinLoc.c_str(), ret, err, strerror(err));
+                    return -err;
+                }
+            }
+            if (chmod(progPinLoc.c_str(), 0440)) {
+                const int err = errno;
+                ALOGE("chmod %s 0440 -> [%d:%s]", progPinLoc.c_str(), err, strerror(err));
+                return -err;
+            }
+            if (chown(progPinLoc.c_str(), (uid_t)cs[i].prog_def->uid,
+                      (gid_t)cs[i].prog_def->gid)) {
+                const int err = errno;
+                ALOGE("chown %s %d %d -> [%d:%s]", progPinLoc.c_str(), cs[i].prog_def->uid,
+                      cs[i].prog_def->gid, err, strerror(err));
+                return -err;
+            }
         }
-        ret = validateProg(fd, cs[i].prog_def->pin_location);
-        if (ret) return ret;
+
+        if (isAtLeastKernelVersion(4, 14, 0)) {
+            int progId = bpfGetFdProgId(fd);
+            if (progId == -1) {
+                const int err = errno;
+                ALOGE("bpfGetFdProgId failed, errno: %d", err);
+                return -err;
+            }
+
+            int jitLen = bpfGetFdJitProgLen(fd);
+            if (jitLen == -1) {
+                const int err = errno;
+                ALOGE("bpfGetFdJitProgLen failed, ret: %d", err);
+                return -err;
+            }
+
+            int xlatLen = bpfGetFdXlatProgLen(fd);
+            if (xlatLen == -1) {
+                const int err = errno;
+                ALOGE("bpfGetFdXlatProgLen failed, ret: %d", err);
+                return -err;
+            }
+            ALOGI("prog %s id %d len jit:%d xlat:%d", progPinLoc.c_str(), progId, jitLen, xlatLen);
+
+            if (!jitLen && bpfloader_ver >= BPFLOADER_MAINLINE_25Q2_VERSION) {
+                ALOGE("Kernel eBPF JIT failure for %s", progPinLoc.c_str());
+                return -ENOTSUP;
+            }
+        }
     }
 
     return 0;
 }
 
-static int prepareLoadMaps(const struct bpf_object* obj, const vector<struct bpf_map_def>& md) {
-    for (unsigned i = 0; i < md.size(); i++) {
-        struct bpf_map* m = bpf_object__find_map_by_name(obj, md[i].name());
-        if (!m) {
-            ALOGE("bpf_object does not contain map: %s", md[i].name());
-            return -1;
-        }
-
-        if (api_level_full < md[i].bpfloader_min_ver || api_level_full >= md[i].bpfloader_max_ver) {
-            ALOGD("skipping map %s: bpfloader 0x%05x is outside required range [0x%05x, 0x%05x)",
-                  md[i].name(), api_level_full,
-                  md[i].bpfloader_min_ver, md[i].bpfloader_max_ver);
-            bpf_map__set_autocreate(m, false);
-            continue;
-        }
-
-        if (kernelVer < md[i].min_kver || kernelVer >= md[i].max_kver) {
-            ALOGD("skipping map %s: kernel version 0x%x is outside required range [0x%x, 0x%x)",
-                  md[i].name(), kernelVer, md[i].min_kver, md[i].max_kver);
-            bpf_map__set_autocreate(m, false);
-            continue;
-        }
-
-        if (!isMapTypeSupported(md[i].type)) {
-            ALOGD("skipping unsupported map type(%d): %s", md[i].type, md[i].name());
-            bpf_map__set_autocreate(m, false);
-            continue;
-        }
-
-        bpf_map__set_type(m, sanitizeMapType(md[i].type));
-        bpf_map__set_map_flags(m, sanitizeMapFlags(md[i].map_flags));
-    }
-    return 0;
-}
-
-static int prepareLoadProgs(const struct bpf_object* obj, const vector<codeSection>& cs) {
-    for (int i = 0; i < (int)cs.size(); i++) {
-        if (!cs[i].prog_def.has_value()) {
-            ALOGE("[%d] missing program definition! bad bpf.o build?", i);
-            return -EINVAL;
-        }
-        string program_name = cs[i].program_name;
-        struct bpf_program* prog = bpf_object__find_program_by_name(obj, program_name.c_str());
-        if (!prog) {
-            ALOGE("bpf_object does not contain program: %s", cs[i].program_name.c_str());
-            return -1;
-        }
-
-        unsigned min_kver = cs[i].prog_def->min_kver;
-        unsigned max_kver = cs[i].prog_def->max_kver;
-        if (kernelVer < min_kver || kernelVer >= max_kver) {
-            ALOGD("skipping prog %s: kernel version 0x%x is outside required range [0x%x, 0x%x)",
-                  cs[i].prog_def->name(), kernelVer, min_kver, max_kver);
-            bpf_program__set_autoload(prog, false);
-            continue;
-        }
-
-        int bpfMinVer = cs[i].prog_def->bpfloader_min_ver;
-        int bpfMaxVer = cs[i].prog_def->bpfloader_max_ver;
-        if (api_level_full < bpfMinVer || api_level_full >= bpfMaxVer) {
-            ALOGD("skipping prog %s: bpfloader 0x%05x is outside required range [0x%05x, 0x%05x)",
-                  cs[i].prog_def->name(), api_level_full, bpfMinVer, bpfMaxVer);
-            bpf_program__set_autoload(prog, false);
-            continue;
-        }
-
-        if (cs[i].prog_def->optional) {
-            // TODO: Support optional program
-            ALOGE("Optional program cannot be loaded by libbpf");
-            return -1;
-        }
-
-        bpf_program__set_type(prog, cs[i].prog_def->type);
-        bpf_program__set_expected_attach_type(prog, cs[i].prog_def->attach_type);
-    }
-    return 0;
-}
-
-static int pinMaps(const struct bpf_object* obj, const vector<struct bpf_map_def>& md) {
-    for (unsigned i = 0; i < md.size(); i++) {
-        struct bpf_map* m = bpf_object__find_map_by_name(obj, md[i].name());
-        if (!m) {
-            ALOGE("bpf_object does not contain map: %s", md[i].name());
-            return -1;
-        }
-        // This map was skipped
-        if (!bpf_map__autocreate(m)) continue;
-
-        if (access(md[i].pin_location, F_OK) == 0) {
-            ALOGE("Reusing map is not supported: %s", md[i].name());
-            return -1;
-        }
-
-        int ret = pinMap(bpf_map__fd(m), md[i]);
-        if (ret) return ret;
-    }
-    return 0;
-}
-
-static int pinProgs(const struct bpf_object * obj,
-                    const vector<codeSection>& cs) {
-    int ret;
-
-    for (int i = 0; i < (int)cs.size(); i++) {
-        string program_name = cs[i].program_name;
-        struct bpf_program* prog = bpf_object__find_program_by_name(obj, program_name.c_str());
-        if (!prog) {
-            ALOGE("bpf_object does not contain program: %s", program_name.c_str());
-            return -1;
-        }
-        // This program was skipped
-        if (!bpf_program__autoload(prog)) continue;
-
-        if (access(cs[i].prog_def->pin_location, F_OK) == 0) {
-            // TODO: Skip loading lower priority program
-            ALOGI("Higher priority program is already pinned, skip pinning %s", cs[i].prog_def->name());
-            continue;
-        }
-
-        int fd = bpf_program__fd(prog);
-        ret = pinProg(fd, cs[i].prog_def.value());
-        if (ret) return ret;
-        ret = validateProg(fd, cs[i].prog_def->pin_location);
-        if (ret) return ret;
-    }
-    return 0;
-}
-
-static int loadProgByLibbpf(const char* const elfPath) {
-    ElfObject elfObj(elfPath);
-    vector<struct bpf_map_def> md;
-    vector<codeSection> cs;
-    int ret;
-
-    LIBBPF_OPTS(bpf_object_open_opts, opts,
-        .bpf_token_path = "",
-    );
-    struct bpf_object* obj = bpf_object__open_file(elfPath, &opts);
-    if (!obj) return -1;
-    auto objGuard = base::make_scope_guard([&obj] { bpf_object__close(obj); });
-
-    ret = elfObj.readSectionByName(".android_maps", md);
-    if (ret) return ret;
-
-    ret = prepareLoadMaps(obj, md);
-    if (ret) return ret;
-
-    ret = readCodeSections(elfObj, cs);
-    if (ret && ret != -ENOENT) return ret;
-
-    ret = prepareLoadProgs(obj, cs);
-    if (ret) return ret;
-
-    ret = bpf_object__load(obj);
-    if (ret) return ret;
-    // On Linux Kernels older than 4.18 BPF_BTF_LOAD command doesn't exist.
-    if (isAtLeastKernelVersion(4, 19) && bpf_object__btf_fd(obj) < 0) return -1;
-
-    ret = pinMaps(obj, md);
-    if (ret) return ret;
-
-    ret = pinProgs(obj, cs);
-    if (ret) return ret;
-
-    return 0;
-}
-
-int loadProg(const char* const elfPath) {
-    ElfObject elfObj(elfPath);
+int loadProg(const char* const elfPath, const unsigned int bpfloader_ver,
+             const char* const prefix) {
     vector<char> license;
     vector<codeSection> cs;
-    vector<struct bpf_map_def> md;
     vector<unique_fd> mapFds;
     int ret;
 
-    ret = elfObj.readSectionByName("license", license);
+    ifstream elfFile(elfPath, ios::in | ios::binary);
+    if (!elfFile.is_open()) return -1;
+
+    ret = readSectionByName("license", elfFile, license);
     if (ret) {
         ALOGE("Couldn't find license in %s", elfPath);
         return ret;
@@ -1336,31 +1369,48 @@ int loadProg(const char* const elfPath) {
               elfPath, (char*)license.data());
     }
 
-    ALOGD("Processing ELF object %s", elfPath);
+    unsigned int bpfLoaderMinVer = readSectionUint("bpfloader_min_ver", elfFile);
+    unsigned int bpfLoaderMaxVer = readSectionUint("bpfloader_max_ver", elfFile);
 
-    ret = elfObj.readSectionByName(".android_maps", md);
-    if (ret == -2) ret = 0; // -2 means there were no maps to read
-    if (ret) return ret;
+    // inclusive lower bound check
+    if (bpfloader_ver < bpfLoaderMinVer) {
+        ALOGD("BpfLoader version 0x%05x ignoring ELF object %s with min ver 0x%05x",
+              bpfloader_ver, elfPath, bpfLoaderMinVer);
+        return 0;
+    }
 
-    ret = createMaps(elfObj, md, mapFds);
+    // exclusive upper bound check
+    if (bpfloader_ver >= bpfLoaderMaxVer) {
+        ALOGD("BpfLoader version 0x%05x ignoring ELF object %s with max ver 0x%05x",
+              bpfloader_ver, elfPath, bpfLoaderMaxVer);
+        return 0;
+    }
+
+    ALOGD("BpfLoader version 0x%05x processing ELF object %s with ver [0x%05x,0x%05x)",
+          bpfloader_ver, elfPath, bpfLoaderMinVer, bpfLoaderMaxVer);
+
+    ret = createMaps(elfPath, elfFile, mapFds, prefix, bpfloader_ver);
     if (ret) {
         ALOGE("Failed to create maps: (ret=%d) in %s", ret, elfPath);
         return ret;
     }
 
-    for (unsigned i = 0; i < mapFds.size(); i++)
+    for (int i = 0; i < (int)mapFds.size(); i++)
         ALOGV("map_fd found at %d is %d in %s", i, mapFds[i].get(), elfPath);
 
-    ret = readCodeSections(elfObj, cs);
-    if (ret == -ENOENT) return 0;
+    ret = readCodeSections(elfFile, cs);
+    // BPF .o's with no programs are only supported by mainline netbpfload,
+    // make sure .o's targeting non-mainline (ie. S) bpfloader don't show up.
+    if (ret == -ENOENT && bpfLoaderMinVer >= BPFLOADER_MAINLINE_S_VERSION)
+        return 0;
     if (ret) {
         ALOGE("Couldn't read all code sections in %s", elfPath);
         return ret;
     }
 
-    applyMapRelo(elfObj, md, mapFds, cs);
+    applyMapRelo(elfFile, mapFds, cs);
 
-    ret = loadCodeSections(elfObj, cs, string(license.data()));
+    ret = loadCodeSections(elfPath, cs, string(license.data()), prefix, bpfloader_ver);
     if (ret) ALOGE("Failed to load programs, loadCodeSections ret=%d", ret);
 
     return ret;
@@ -1374,63 +1424,109 @@ static bool exists(const char* const path) {
     abort();  // can only hit this if permissions (likely selinux) are screwed up
 }
 
-static bool loadObject(const char* const progPath, const bool useLibbpf = false) {
-    if (useLibbpf ? loadProgByLibbpf(progPath) : loadProg(progPath)) {
-        ALOGE("Failed to load object: %s, libbpf: %d", progPath, useLibbpf);
-        return false;
-    }
-    ALOGD("Loaded object: %s, libbpf: %d", progPath, useLibbpf);
-    return true;
-}
-
 #define APEXROOT "/apex/com.android.tethering"
-#define BPFROOT APEXROOT "/etc/bpf/mainline/"
+#define BPFROOT APEXROOT "/etc/bpf"
 
-static bool loadAllObjects() {
-    bool libbpf = isAtLeast26Q1 || useLibBpf;
-    if (!loadObject(BPFROOT "offload.o")) return false;
-    if (!loadObject(BPFROOT "test.o", libbpf)) return false;
-    if (isAtLeastT) {
-        if (!loadObject(BPFROOT "clatd.o", libbpf)) return false;
-        if (!loadObject(BPFROOT "dscpPolicy.o", libbpf)) return false;
-        if (!loadObject(BPFROOT "netd.o", libbpf)) return false;
+const Location locations[] = {
+        // S+ Tethering mainline module (network_stack): tether offload
+        {
+                .dir = BPFROOT "/tethering/",
+                .prefix = "tethering/",
+                .t_plus = false,
+        },
+        // T+ Tethering mainline module (shared with netd & system server)
+        // netutils_wrapper (for iptables xt_bpf) has access to programs
+        {
+                .dir = BPFROOT "/netd_shared/",
+                .prefix = "netd_shared/",
+        },
+        // T+ Tethering mainline module (shared with netd & system server)
+        // netutils_wrapper has no access, netd has read only access
+        {
+                .dir = BPFROOT "/netd_readonly/",
+                .prefix = "netd_readonly/",
+        },
+        // T+ Tethering mainline module (shared with system server)
+        {
+                .dir = BPFROOT "/net_shared/",
+                .prefix = "net_shared/",
+        },
+        // T+ Tethering mainline module (not shared, just network_stack)
+        {
+                .dir = BPFROOT "/net_private/",
+                .prefix = "net_private/",
+        },
+};
+
+static int loadAllElfObjects(const unsigned int bpfloader_ver, const Location& location) {
+    int retVal = 0;
+    DIR* dir;
+    struct dirent* ent;
+
+    if ((dir = opendir(location.dir)) != NULL) {
+        while ((ent = readdir(dir)) != NULL) {
+            string s = ent->d_name;
+            if (!EndsWith(s, ".o")) continue;
+
+            string progPath(location.dir);
+            progPath += s;
+
+            int ret = loadProg(progPath.c_str(), bpfloader_ver, location.prefix);
+            if (ret) {
+                retVal = ret;
+                ALOGE("Failed to load object: %s, ret: %s", progPath.c_str(), std::strerror(-ret));
+            } else {
+                ALOGD("Loaded object: %s", progPath.c_str());
+            }
+        }
+        closedir(dir);
     }
-    return true;
+    return retVal;
 }
 
-static bool createDir(const char* const dir) {
-    mode_t prevUmask = umask(0);
+static int createSysFsBpfSubDir(const char* const prefix) {
+    if (*prefix) {
+        mode_t prevUmask = umask(0);
 
-    if (mkdir(dir, S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO) && errno != EEXIST) {
-        umask(prevUmask); // cannot fail
-        ALOGE("Failed to create directory: %s, ret: %s", dir, std::strerror(errno));
-        return false;
+        string s = "/sys/fs/bpf/";
+        s += prefix;
+
+        errno = 0;
+        int ret = mkdir(s.c_str(), S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO);
+        if (ret && errno != EEXIST) {
+            const int err = errno;
+            ALOGE("Failed to create directory: %s, ret: %s", s.c_str(), std::strerror(err));
+            return -err;
+        }
+
+        umask(prevUmask);
     }
-
-    umask(prevUmask);
-    return true;
+    return 0;
 }
 
 // Technically 'value' doesn't need to be newline terminated, but it's best
 // to include a newline to match 'echo "value" > /proc/sys/...foo' behaviour,
 // which is usually how kernel devs test the actual sysctl interfaces.
-static bool writeFile(const char *filename, const char *value) {
+static int writeProcSysFile(const char *filename, const char *value) {
     unique_fd fd(open(filename, O_WRONLY | O_CLOEXEC));
     if (fd < 0) {
-        ALOGE("open('%s', O_WRONLY | O_CLOEXEC) -> %s", filename, strerror(errno));
-        return false;
+        const int err = errno;
+        ALOGE("open('%s', O_WRONLY | O_CLOEXEC) -> %s", filename, strerror(err));
+        return -err;
     }
     int len = strlen(value);
     int v = write(fd, value, len);
     if (v < 0) {
-        ALOGE("write('%s', '%s', %d) -> %s", filename, value, len, strerror(errno));
-        return false;
+        const int err = errno;
+        ALOGE("write('%s', '%s', %d) -> %s", filename, value, len, strerror(err));
+        return -err;
     }
     if (v != len) {
+        // In practice, due to us only using this for /proc/sys/... files, this can't happen.
         ALOGE("write('%s', '%s', %d) -> short write [%d]", filename, value, len, v);
-        return false;
+        return -EINVAL;
     }
-    return true;
+    return 0;
 }
 
 #define APEX_MOUNT_POINT "/apex/com.android.tethering"
@@ -1532,9 +1628,6 @@ static bool isWear() {
 
 static int libbpfPrint(enum libbpf_print_level lvl, const char *const formatStr,
                        va_list argList) {
-#ifndef NETBPFLOAD_VERBOSE_LOG
-    if (lvl != LIBBPF_WARN) return 0;
-#endif
     int32_t prio;
     switch (lvl) {
       case LIBBPF_WARN:
@@ -1547,23 +1640,11 @@ static int libbpfPrint(enum libbpf_print_level lvl, const char *const formatStr,
         prio = ANDROID_LOG_DEBUG;
         break;
     }
-    if (!formatStr) {
-        LOG_PRI(prio, LOG_TAG, "libbpf (null format string)");
-        return 0;
-    }
-
-    // Print each line to avoid being truncated.
-    char *s = NULL;
-    int ret = vasprintf(&s, formatStr, argList);
-    if (ret == -1) {
-        LOG_PRI(prio, LOG_TAG, "libbpf (format failure)");
-        return 0;
-    }
+    char *s = strdup(formatStr ?: "(no format string)");
     int len = strlen(s);
     if (len && s[len - 1] == '\n')
         s[len - 1] = 0;
-    vector<string> lines = Split(s, "\n");
-    for (const auto& line : lines) LOG_PRI(prio, LOG_TAG, "%s", line.c_str());
+    LOG_PRI_VA(prio, LOG_TAG, s, argList);
     free(s);
     return 0;
 }
@@ -1579,16 +1660,25 @@ static int doLoad(char** argv, char * const envp[]) {
 
     const bool runningAsRoot = !getuid();  // true iff U QPR3 or V+
 
-    const int first_api_level = GetIntProperty("ro.board.first_api_level", api_level_full / 100);
+    const int first_api_level = GetIntProperty("ro.board.first_api_level", api_level);
 
     // last in U QPR2 beta1
     const bool has_platform_bpfloader_rc = exists("/system/etc/init/bpfloader.rc");
     // first in U QPR2 beta~2
     const bool has_platform_netbpfload_rc = exists("/system/etc/init/netbpfload.rc");
 
-    ALOGI("NetBpfLoad (%s) api:%d/%d kver:%07x (%s) libbpf: v%u.%u uid:%d rc:%d%d",
-          argv[0], android_get_device_api_level(), api_level_full,
-          kernelVer, describeArch(), libbpf_major_version(),
+    // Version of Network BpfLoader depends on the Android OS version
+    unsigned int bpfloader_ver = BPFLOADER_MAINLINE_S_VERSION;  // [42u]
+    if (isAtLeastT) ++bpfloader_ver;     // [43] BPFLOADER_MAINLINE_T_VERSION
+    if (isAtLeastU) ++bpfloader_ver;     // [44] BPFLOADER_MAINLINE_U_VERSION
+    if (runningAsRoot) ++bpfloader_ver;  // [45] BPFLOADER_MAINLINE_U_QPR3_VERSION
+    if (isAtLeastV) ++bpfloader_ver;     // [46] BPFLOADER_MAINLINE_V_VERSION
+    if (isAtLeast25Q2) ++bpfloader_ver;  // [47] BPFLOADER_MAINLINE_25Q2_VERSION
+
+    ALOGI("NetBpfLoad v0.%u (%s) api:%d/%d kver:%07x (%s) libbpf: v%u.%u "
+          "uid:%d rc:%d%d",
+          bpfloader_ver, argv[0], android_get_device_api_level(), api_level,
+          kernelVersion(), describeArch(), libbpf_major_version(),
           libbpf_minor_version(), getuid(), has_platform_bpfloader_rc,
           has_platform_netbpfload_rc);
 
@@ -1599,66 +1689,55 @@ static int doLoad(char** argv, char * const envp[]) {
 
     if (has_platform_bpfloader_rc && has_platform_netbpfload_rc) {
         ALOGE("Platform has *both* bpfloader & netbpfload init scripts.");
-        return 2;
+        return 1;
     }
 
     logTetheringApexVersion();
 
     // both S and T require kernel 4.9 (and eBpf support)
-    // (this also guarantees 'kernelVer' isn't an invalid uninitialized 0)
-    if (!isAtLeastKernelVersion(4, 9)) {
-        ALOGE("Android S & T require kernel 4.9.");
-        return 3;
+    if (!isAtLeastKernelVersion(4, 9, 0)) {
+        ALOGW("Android S & T require kernel 4.9.");
     }
 
     // U bumps the kernel requirement up to 4.14
-    if (isAtLeastU && !isAtLeastKernelVersion(4, 14)) {
-        ALOGE("Android U requires kernel 4.14.");
-        return 4;
+    if (isAtLeastU && !isAtLeastKernelVersion(4, 14, 0)) {
+        ALOGW("Android U requires kernel 4.14.");
     }
 
     // V bumps the kernel requirement up to 4.19
     // see also: //system/netd/tests/kernel_test.cpp TestKernel419
-    if (isAtLeastV && !isAtLeastKernelVersion(4, 19)) {
-        ALOGE("Android V requires kernel 4.19.");
-        return 5;
+    if (isAtLeastV && !isAtLeastKernelVersion(4, 19, 0)) {
+        ALOGW("Android V requires kernel 4.19.");
     }
 
     // 25Q2 bumps the kernel requirement up to 5.4
     // see also: //system/netd/tests/kernel_test.cpp TestKernel54
-    if (isAtLeast25Q2 && !isAtLeastKernelVersion(5, 4)) {
-        ALOGE("Android 25Q2 requires kernel 5.4.");
-        return 6;
-    }
-
-    // 25Q4 bumps the kernel requirement up to 5.10
-    // see also: //system/netd/tests/kernel_test.cpp TestKernel510
-    if (isAtLeast25Q4 && !isAtLeastKernelVersion(5, 10)) {
-        ALOGW("Android 25Q4 requires kernel 5.10.");
+    if (isAtLeast25Q2 && !isAtLeastKernelVersion(5, 4, 0)) {
+        ALOGW("Android 25Q2 requires kernel 5.4.");
     }
 
     // Technically already required by U, but only enforce on V+
     // see also: //system/netd/tests/kernel_test.cpp TestKernel64Bit
-    if (isAtLeastV && isKernel32Bit() && isAtLeastKernelVersion(5, 16)) {
+    if (isAtLeastV && isKernel32Bit() && isAtLeastKernelVersion(5, 16, 0)) {
         ALOGE("Android V+ platform with 32 bit kernel version >= 5.16.0 is unsupported");
-        if (!isTV()) return 8;
+        if (!isTV()) return 1;
     }
 
     if (isKernel32Bit() && isAtLeast25Q2) {
         ALOGE("Android 25Q2 requires 64 bit kernel.");
-        return 9;
+        return 1;
     }
 
     // 6.6 is highest version supported by Android V, so this is effectively W+ (sdk=36+)
-    if (isKernel32Bit() && isAtLeastKernelVersion(6, 7)) {
+    if (isKernel32Bit() && isAtLeastKernelVersion(6, 7, 0)) {
         ALOGE("Android platform with 32 bit kernel version >= 6.7.0 is unsupported");
-        return 10;
+        return 1;
     }
 
     // Various known ABI layout issues, particularly wrt. bpf and ipsec/xfrm.
     if (isAtLeastV && isKernel32Bit() && isX86()) {
         ALOGE("Android V requires X86 kernel to be 64-bit.");
-        if (!isTV()) return 11;
+        if (!isTV()) return 1;
     }
 
     if (isAtLeastV) {
@@ -1686,7 +1765,7 @@ static int doLoad(char** argv, char * const envp[]) {
 #undef REQUIRE
 
         if (bad) {
-            ALOGE("Unsupported kernel version (%07x).", kernelVer);
+            ALOGE("Unsupported kernel version (%07x).", kernelVersion());
         }
     }
 
@@ -1715,7 +1794,7 @@ static int doLoad(char** argv, char * const envp[]) {
      * Note, however, that TV and Wear devices will continue to support 32-bit userspace
      * on ARM64.
      */
-    if (isUserspace32bit() && isAtLeastKernelVersion(6, 2)) {
+    if (isUserspace32bit() && isAtLeastKernelVersion(6, 2, 0)) {
         // Stuff won't work reliably, but...
         if (isArm() && (isTV() || isWear())) {
             // exempt Arm TV or Wear devices (arm32 ABI is far less problematic than x86-32)
@@ -1726,49 +1805,37 @@ static int doLoad(char** argv, char * const envp[]) {
             ALOGW("[Arm KernelUpRev] 32-bit userspace unsupported on 6.2+ kernels.");
         } else if (isArm()) {
             ALOGE("[Arm] 64-bit userspace required on 6.2+ kernels (%d).", first_api_level);
-            return 12;
+            return 1;
         } else { // x86 since RiscV cannot be 32-bit
             ALOGE("[x86] 64-bit userspace required on 6.2+ kernels.");
-            return 13;
+            return 1;
         }
     }
 
-    // Linux 6.12 was an LTS released at the end of 2024 (Nov 17),
-    // and was first supported by Android 16 / 25Q2 (released in June 2025).
-    // The next Linux LTS should be released near the end of 2025,
-    // and will likely be 6.18.
-    // Since officially Android only supports LTS, 6.13+ really means 6.18+,
-    // and won't be supported before 2026, most likely Android 17 / 26Q2.
-    // 6.13+ (implying 26Q2+) requires 64-bit userspace.
-    if (isUserspace32bit() && isAtLeastKernelVersion(6, 13)) {
-        // due to previous check only reachable on Arm && (<=T kernel uprev || TV || Wear)
-        ALOGE("64-bit userspace required on 6.13+ kernels.");
-        return 14;
+    // On handheld, 6.6 is highest version supported by Android V (sdk=35), so this is for sdk=36+
+    if (!isArm() && isUserspace32bit() && isAtLeastKernelVersion(6, 7, 0)) {
+        ALOGE("64-bit userspace required on 6.7+ kernels.");
+        return 1;
     }
 
     if (isAtLeast25Q2) {
         FILE * f = fopen("/system/etc/init/netbpfload.rc", "re");
         if (!f) {
             ALOGE("failure opening /system/etc/init/netbpfload.rc");
-            return 15;
+            return 1;
         }
         int y = -1, q = -1, a = -1, b = -1, c = -1;
         int v = fscanf(f, "# %d %d %d %d %d #", &y, &q, &a, &b, &c);
         ALOGI("detected %d of 5: %dQ%d api:%d.%d.%d", v, y, q, a, b, c);
         fclose(f);
-        if (v != 5) return 16;
-        if (y < 2025 || y > 2099) return 17;
-        if (q < 1 || q > 4) return 18;
-        if (a < 36) return 19;
-        if (b < 0 || b > 4) return 20;
-        if (c < 0) return 21;
+        if (v != 5 || y != 2025 || q != 2 || a != 36 || b || c) return 1;
     }
 
     // Ensure we can determine the Android build type.
     if (!isEng() && !isUser() && !isUserdebug()) {
         ALOGE("Failed to determine the build type: got %s, want 'eng', 'user', or 'userdebug'",
               getBuildType().c_str());
-        return 22;
+        return 1;
     }
 
     if (runningAsRoot) {
@@ -1778,8 +1845,8 @@ static int doLoad(char** argv, char * const envp[]) {
         // but we need 0 (enabled)
         // (this writeFile is known to fail on at least 4.19, but always defaults to 0 on
         // pre-5.13, on 5.13+ it depends on CONFIG_BPF_UNPRIV_DEFAULT_OFF)
-        if (!writeFile("/proc/sys/kernel/unprivileged_bpf_disabled", "0\n") &&
-            isAtLeastKernelVersion(5, 13)) return 23;
+        if (writeProcSysFile("/proc/sys/kernel/unprivileged_bpf_disabled", "0\n") &&
+            isAtLeastKernelVersion(5, 13, 0)) return 1;
     }
 
     if (isAtLeastU) {
@@ -1794,127 +1861,60 @@ static int doLoad(char** argv, char * const envp[]) {
         //  kernel does not have CONFIG_BPF_JIT=y)
         // BPF_JIT is required by R VINTF (which means 4.14/4.19/5.4 kernels),
         // but 4.14/4.19 were released with P & Q, and only 5.4 is new in R+.
-        if (!writeFile("/proc/sys/net/core/bpf_jit_enable", "1\n")) return 24;
+        if (writeProcSysFile("/proc/sys/net/core/bpf_jit_enable", "1\n")) return 1;
 
         // Enable JIT kallsyms export for privileged users only
         // (Note: this (open) will fail with ENOENT 'No such file or directory' if
         //  kernel does not have CONFIG_HAVE_EBPF_JIT=y)
-        if (!writeFile("/proc/sys/net/core/bpf_jit_kallsyms", "1\n")) return 25;
+        if (writeProcSysFile("/proc/sys/net/core/bpf_jit_kallsyms", "1\n")) return 1;
     }
 
     // Create all the pin subdirectories
-    // (this must be done first to allow create_location and pin_subdir functionality,
+    // (this must be done first to allow selinux_context and pin_subdir functionality,
     //  which could otherwise fail with ENOENT during object pinning or renaming,
     //  due to ordering issues)
-    if (!createDir("/sys/fs/bpf/tethering")) return 26;
-    // This is technically T+ but S also needs it for the 'mainline_done' file.
-    if (!createDir("/sys/fs/bpf/netd_shared")) return 27;
-
-    if (isAtLeastT) {
-        if (!createDir("/sys/fs/bpf/netd_readonly")) return 28;
-        if (!createDir("/sys/fs/bpf/net_shared")) return 29;
-        if (!createDir("/sys/fs/bpf/net_private")) return 30;
-
-        // This one is primarily meant for triggering genfscon rules.
-        if (!createDir("/sys/fs/bpf/loader")) return 31;
+    for (const auto& location : locations) {
+        if (location.t_plus && !isAtLeastT) continue;
+        if (createSysFsBpfSubDir(location.prefix)) return 1;
     }
 
-    if (runningAsRoot) {  // implies U QPR3+ and kernel 4.14+
-        // There should not be any programs or maps yet
-        errno = 0;
-        uint32_t progId = bpfGetNextProgId(0);  // expect 0 with errno == ENOENT
-        if (progId || errno != ENOENT) {
-            ALOGE("bpfGetNextProgId(zero) returned %u (errno %d)", progId, errno);
-            return 32;
-        }
-        errno = 0;
-        uint32_t mapId = bpfGetNextMapId(0);  // expect 0 with errno == ENOENT
-        if (mapId || errno != ENOENT) {
-            ALOGE("bpfGetNextMapId(zero) returned %u (errno %d)", mapId, errno);
-            return 33;
-        }
-    } else if (isAtLeastKernelVersion(4, 14)) {  // implies S through U QPR2
-        // bpfGetNext{Prog,Map}Id require 4.14+
-        // furthermore since we're not running as root, we're not the initial
-        // platform bpfloader, so there may already be some maps & programs.
-        uint32_t mapId = 0;
-        while (true) {
-            errno = 0;
-            uint32_t next = bpfGetNextMapId(mapId);
-            if (!next && errno == ENOENT) break;
-            if (next <= mapId) {
-                ALOGE("bpfGetNextMapId(%u) returned %u errno %d", mapId, next, errno);
-                return 34;
-            }
-            mapId = next;
-        }
-        // mapId is now the last map id, creating a new map should change that
-        unique_fd map(createMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 1, 0));
-        errno = 0;
-        uint32_t next = bpfGetNextMapId(mapId);
-        if (next <= mapId) {
-            // We should fail here on Xiaomi S 4.14.180 due to kernel uapi bug,
-            // which causes bpfGetNextMapId to behave as bpfGetNextProgId,
-            // and thus it should return 0 with errno == ENOENT.
-            ALOGE("bpfGetNextMapId(final %d) returned %d errno %d", mapId, next, errno);
-            if (next || errno != ENOENT) return 35;
-            if (isAtLeastT || isAtLeastKernelVersion(4, 20)) return 36;
-            // implies Android S with 4.14 or 4.19 kernel
-            ALOGW("Detected kernel with invalid BPF UAPI - disabling mainline use of eBPF.");
-            // leave a flag that we're 'done'
-            if (!createDir("/sys/fs/bpf/netd_shared/mainline_done")) return 37;
-            return 0;
-        }
-    } else {  // implies S/T with 4.9 kernel
-        // nothing we can do.
+    if (isAtLeastT) {
+        // Note: there's no actual src dir for fs_bpf_loader .o's,
+        // so it is not listed in 'locations[].prefix'.
+        // This is because this is primarily meant for triggering genfscon rules,
+        // and as such this will likely always be the case.
+        // Thus we need to manually create the /sys/fs/bpf/loader subdirectory.
+        if (createSysFsBpfSubDir("loader")) return 1;
     }
 
     // Load all ELF objects, create programs and maps, and pin them
-    if (!loadAllObjects()) {
-        ALOGE("=== CRITICAL FAILURE LOADING BPF PROGRAMS ===");
-        ALOGE("If this triggers reliably, you're probably missing kernel options or patches.");
-        ALOGE("If this triggers randomly, you might be hitting some memory allocation "
-              "problems or startup script race.");
-        ALOGE("--- DO NOT EXPECT SYSTEM TO BOOT SUCCESSFULLY ---");
-        sleep(20);
-        return 38;
-    }
-
-    {
-        // Create a trivial bpf map: a two element array [int->int]
-        unique_fd map(createMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 2, 0));
-
-        int one = 1;
-        int value = 123;
-        if (writeToMapEntry(map, &one, &value, BPF_ANY)) {
-            ALOGE("Critical kernel bug - failure to write into index 1 of 2 element bpf map array.");
-            if (isAtLeastT) return 39;
-        }
-
-        const char* const kernel_bugs_map_path = "/sys/fs/bpf/tethering/map_kernel_bugs";
-        int ret = bpfFdPin(map, kernel_bugs_map_path);
-        if (ret) {
-            ALOGE("pin -> %d [%d:%s]", ret, errno, strerror(errno));
-            return 40;
-        }
-
-        ret = chmod(kernel_bugs_map_path, 0440);
-        if (ret) {
-            ALOGE("chmod %s 0440 -> %d [%d:%s]", kernel_bugs_map_path,
-                  ret, errno, strerror(errno));
-            return 41;
-        }
-
-        ret = chown(kernel_bugs_map_path, AID_ROOT, AID_NETWORK_STACK);
-        if (ret) {
-            ALOGE("chown %s %d %d -> %d [%d:%s]", kernel_bugs_map_path, AID_ROOT,
-                  AID_NETWORK_STACK, ret, errno, strerror(errno));
-            return 42;
+    for (const auto& location : locations) {
+        if (location.t_plus && !isAtLeastT) continue;
+        if (loadAllElfObjects(bpfloader_ver, location) != 0) {
+            ALOGE("=== CRITICAL FAILURE LOADING BPF PROGRAMS FROM %s ===", location.dir);
+            ALOGE("If this triggers reliably, you're probably missing kernel options or patches.");
+            ALOGE("If this triggers randomly, you might be hitting some memory allocation "
+                  "problems or startup script race.");
+            ALOGE("--- DO NOT EXPECT SYSTEM TO BOOT SUCCESSFULLY ---");
+            sleep(20);
+            return 2;
         }
     }
+
+    int key = 1;
+    int value = 123;
+    unique_fd map(
+            createMap(BPF_MAP_TYPE_ARRAY, sizeof(key), sizeof(value), 2, 0));
+    if (writeToMapEntry(map, &key, &value, BPF_ANY)) {
+        ALOGE("Critical kernel bug - failure to write into index 1 of 2 element bpf map array.");
+        return 1;
+    }
+
+    // on S we haven't created this subdir yet, but we need it for 'mainline_done' flag below
+    if (!isAtLeastT && createSysFsBpfSubDir("netd_shared")) return 1;
 
     // leave a flag that we're done
-    if (!createDir("/sys/fs/bpf/netd_shared/mainline_done")) return 43;
+    if (createSysFsBpfSubDir("netd_shared/mainline_done")) return 1;
 
     // platform bpfloader will only succeed when run as root
     if (!runningAsRoot) {
@@ -1940,7 +1940,7 @@ static int doLoad(char** argv, char * const envp[]) {
     const char * args[] = { platformBpfLoader, NULL, };
     execve(args[0], (char**)args, envp);
     ALOGE("FATAL: execve('%s'): %d[%s]", platformBpfLoader, errno, strerror(errno));
-    return 44;
+    return 1;
 }
 
 }  // namespace bpf
